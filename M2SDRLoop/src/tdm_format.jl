@@ -105,6 +105,28 @@ function _lead(shifts::Tuple, num_taps::Integer)
     lead
 end
 
+# The carrier table: a ±127 cosine and sine over 2^CARRIER_LUT_BITS phases.
+const CARRIER_COS = ntuple(
+    k -> round(Int, CARRIER_AMPLITUDE * cos(2π * (k - 1) / (1 << CARRIER_LUT_BITS))),
+    Val(1 << CARRIER_LUT_BITS),
+)
+const CARRIER_SIN = ntuple(
+    k -> round(Int, CARRIER_AMPLITUDE * sin(2π * (k - 1) / (1 << CARRIER_LUT_BITS))),
+    Val(1 << CARRIER_LUT_BITS),
+)
+
+"""
+The carrier table's gain on a tone: what a unit carrier at any phase comes out of
+the wipe-off as, the table's fundamental (≈ 127.16 for the rounded ±127 table).
+"""
+const CARRIER_GAIN =
+    sum(
+        k ->
+            CARRIER_COS[k] * cos(2π * (k - 1) / (1 << CARRIER_LUT_BITS)) +
+            CARRIER_SIN[k] * sin(2π * (k - 1) / (1 << CARRIER_LUT_BITS)),
+        1:(1<<CARRIER_LUT_BITS),
+    ) / (1 << CARRIER_LUT_BITS)
+
 # Signed and unsigned fixed-point words.
 carrier_word(freq_hz::Float64, fs::Float64) =
     UInt32(mod(round(Int64, freq_hz / fs * 4294967296.0), Int64(4294967296)))
@@ -188,16 +210,17 @@ How the gateware replicates a signal: chip `j`, sub-chip `k` (of `subchips`
 equal parts of the chip) is `code[j] * sign[k] * (level[k] ? amp_hi : amp_lo)`,
 packed into the `s_subcarrier` and `s_amplitude` words. `supported` is false
 for a signal whose replica does not factor that way (TMBOC, a baked secondary
-code) or does not fit the table.
+code) or does not fit the table. `rms` is the replica's RMS over a chip.
 """
 struct SubchipReplica
     supported::Bool
     subchips::Int
     subcarrier::UInt32
     amplitude::UInt32
+    rms::Float64
 end
 
-const UNSUPPORTED_REPLICA = SubchipReplica(false, 1, SUBCARRIER_BPSK, AMPLITUDE_UNIT)
+const UNSUPPORTED_REPLICA = SubchipReplica(false, 1, SUBCARRIER_BPSK, AMPLITUDE_UNIT, 1.0)
 
 is_bpsk(r::SubchipReplica) =
     r.subcarrier == SUBCARRIER_BPSK && r.amplitude == AMPLITUDE_UNIT
@@ -229,8 +252,10 @@ function subchip_replica(signal::AbstractGNSSSignal)
     hi < (1 << AMP_BITS) || return UNSUPPORTED_REPLICA
     sign = UInt32(0)
     level = UInt32(0)
+    power = 0
     for k = 1:P
         v = flip * Int(table[k, 1])
+        power += v * v
         abs(v) == hi || abs(v) == lo || return UNSUPPORTED_REPLICA
         v < 0 && (sign |= UInt32(1) << (k - 1))
         abs(v) == hi && hi != lo && (level |= UInt32(1) << (k - 1))
@@ -248,8 +273,22 @@ function subchip_replica(signal::AbstractGNSSSignal)
         P,
         sign | level << MAX_SUBCHIPS | UInt32(P) << (2 * MAX_SUBCHIPS),
         UInt32(hi) | UInt32(lo) << 8,
+        sqrt(power / P),
     )
 end
+
+"""
+    output_scale(signal, replica) -> Float64
+
+What the driver multiplies a dump's sums by to put them on the software
+correlator's scale, HardwareLoopCore's contract: the sums a unit carrier and a
+replica of `signal`'s code amplitude (`get_code_amplitude`) would give. The
+gateware's carry the carrier table's gain and the replica's RMS; since the
+replica is GNSSSignals' own table, its RMS is the code amplitude, and the scale
+is `1 / CARRIER_GAIN` for every signal it replicates.
+"""
+output_scale(signal::AbstractGNSSSignal, r::SubchipReplica) =
+    Float64(get_code_amplitude(signal)) / (CARRIER_GAIN * r.rms)
 
 """
 Chip `j` (from 0) of `prn`'s code is negative: the sign of its first sub-chip in GNSSSignals' table.

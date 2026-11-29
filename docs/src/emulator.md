@@ -33,14 +33,14 @@ core = LoopCore(driver, (GPSL1CA(),), segment)
 # Hand PRN 11 to channel 1, as the receiver would after acquisition.
 try_publish!(command_ring(segment), CommandTag(HLP.COMMAND_ARM, 1, 1), ArmCommand(;
     signal = :GPSL1CA, prn = 11, carrier_doppler_hz = -2330.0, code_doppler_hz = -2350 / 1540,
-    code_phase_chips = 500.25, valid_at_sample = 0, tap_sample_shifts = (-2, 0, 2),
-    num_taps = 3, sampling_freq_hz = fs))
+    code_phase_chips = 500.25, application_sample_index = 0,
+    correlator_sample_offsets = (-2, 0, 2), num_correlators = 3))
 
 for block = 1:1500
     samples = ...            # 4000 Complex{Int16} samples, 12-bit range
     feed!(emu, samples)      # one antenna; pass a second vector for RX2
     service_pass!(core; wait_ms = 0)
-    # Read the loop's per-epoch states from event_ring(segment, 1) here.
+    # Read the loop states from event_ring(segment, 1) here.
 end
 ```
 

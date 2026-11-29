@@ -97,9 +97,9 @@ function nonblocking_pipe()
     fds[1], fds[2]
 end
 
-const E1_SHIFTS = (Int32(-2), Int32(-1), Int32(0), Int32(1), Int32(2))   # TrackingLoops' five taps at 4 MS/s
+const E1_SHIFTS = (Int32(-2), Int32(-1), Int32(0), Int32(1), Int32(2))   # TrackingLoops' five correlators at 4 MS/s
 e1_spec(prn, doppler, code_phase) = ArmSpec(
-    GalileoE1B(),
+    GalileoE1B(CBOC),
     prn,
     doppler,
     doppler / 1540,
@@ -111,8 +111,6 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
     1,
     1,
     FS,
-    1.0,
-    Float64(get_code_amplitude(GalileoE1B())),
 )
 
 @testset "M2SDRLoop" begin
@@ -181,8 +179,6 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             1,
             1,
             FS,
-            1.0,
-            1.0,
         )
         @test arm!(d, 2, spec) == ARM_ACCEPTED
         @test assignment_start(d, 2) == typemax(Int64)
@@ -199,33 +195,42 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         dumps = filter(r -> !is_strobe(r), records)
         strobes = filter(is_strobe, records)
         @test length(strobes) == n ÷ d.strobe_period
-        @test all(r -> r.channel == 2 && r.prn == prn && r.num_taps == 3, dumps)
+        @test all(r -> r.channel == 2 && r.prn == prn && r.num_correlators == 3, dumps)
         # Records tile the axis from the assignment start, one code period each.
-        @test first(dumps).sample_index - first(dumps).integrated_samples == start
+        @test first(dumps).sample_index - first(dumps).num_integrated_samples == start
         for (a, b) in zip(dumps, dumps[2:end])
-            @test b.sample_index - b.integrated_samples == a.sample_index
+            @test b.sample_index - b.num_integrated_samples == a.sample_index
         end
         full = dumps[2:end]
-        @test all(r -> abs(r.integrated_samples - 4000) <= 1, full)
+        @test all(r -> abs(r.num_integrated_samples - 4000) <= 1, full)
         # The replica is aligned: the prompt dominates, early and late balance,
         # and the reported prompt code phase sits on the period boundary.
         for r in full
-            late, prompt, early = abs(r.taps[1]), abs(r.taps[2]), abs(r.taps[3])
+            late, prompt, early = abs.(r.correlator_outputs[1:3])
             @test prompt > 1.3 * late && prompt > 1.3 * early
             @test abs(early - late) / prompt < 0.3
-            @test min(r.code_phase, 1023 - r.code_phase) < 0.3
+            @test min(r.code_phase_chips, 1023 - r.code_phase_chips) < 0.3
         end
-        # A word changes the carrier: 1 kHz off, the prompt nulls over 1 ms.
-        @test write_word!(d, 2, doppler + 1000.0, doppler / 1540)
+        # On the software correlator's scale: the prompt is the signal's
+        # amplitude per sample, the carrier table's gain divided out.
+        amp = sqrt(10^(50 / 10) * 2 * 60.0^2 / FS)
+        gains =
+            [abs(r.correlator_outputs[2]) / (r.num_integrated_samples * amp) for r in full]
+        @test 0.95 < sum(gains) / length(gains) < 1.05
+        # An NCO command changes the carrier: 1 kHz off, the prompt nulls over 1 ms.
+        @test write_nco_command!(d, 2, doppler + 1000.0, doppler / 1540)
         before = d.words_written
-        @test write_word!(d, 2, doppler + 1000.0, doppler / 1540)  # unchanged: no CSR writes
+        @test write_nco_command!(d, 2, doppler + 1000.0, doppler / 1540)  # unchanged: no CSR writes
         @test d.words_written == before
         empty!(records)
         feed!(emu, synthetic(12000, n; prn, doppler, code_phase, cn0 = 50.0, rng))
         n += 12000
         read_records!(d, records)
         off = filter(r -> !is_strobe(r), records)[2:end]
-        @test all(r -> abs(r.taps[2]) < 0.3 * abs(full[end].taps[2]), off)
+        @test all(
+            r -> abs(r.correlator_outputs[2]) < 0.3 * abs(full[end].correlator_outputs[2]),
+            off,
+        )
         release!(d, 2)
         empty!(records)
         feed!(emu, synthetic(8000, n; prn, doppler, code_phase, cn0 = 50.0, rng))
@@ -250,8 +255,6 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             1,
             1,
             FS,
-            1.0,
-            1.0,
         )
         arm!(d, 1, spec)
         records = DeviceRecord[]
@@ -267,17 +270,17 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
     end
 
     @testset "gnss_loop refuses a signal list it was not built for" begin
-        for signals in ("GalileoE1B", "GPSL1CA, GalileoE1B")
+        for signals in ("GalileoE1B", "GPSL1CA, GalileoE1B", "GPSL1CA,GalileoE5a")
             @test redirect_stderr(devnull) do
                 M2SDRLoop.loop_main(["--csr=/nonexistent/csr.csv", "--signals=$signals"])
             end == 2
         end
         # E1B as CBOC below the rate the receiver can generate it at.
-        @test M2SDRLoop.cboc_min_fs(GalileoE1B()) ≈ 12.276e6
+        @test M2SDRLoop.cboc_min_fs(GalileoE1B(CBOC)) ≈ 12.276e6
         @test redirect_stderr(devnull) do
             M2SDRLoop.loop_main([
                 "--csr=/nonexistent/csr.csv",
-                "--signals=GPSL1CA,GalileoE1B",
+                "--signals=GPSL1CA,GalileoE1B_CBOC",
                 "--fs=4e6",
             ])
         end == 2
@@ -301,8 +304,6 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             1,
             1,
             FS,
-            1.0,
-            1.0,
         )
         arm!(d, 1, spec)
         records = DeviceRecord[]
@@ -317,7 +318,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         @test d.channels[1].state == CH_RUNNING
         @test assignment_start(d, 1) == d.arm_lead_samples + 4
         @test d.stale_records == 0
-        @test first(dumps).sample_index - first(dumps).integrated_samples ==
+        @test first(dumps).sample_index - first(dumps).num_integrated_samples ==
               assignment_start(d, 1)
     end
 
@@ -342,8 +343,6 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             1,
             1,
             FS,
-            1.0,
-            1.0,
         )
         arm!(d, 1, spec)
         function drain()
@@ -398,8 +397,6 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             1,
             1,
             FS,
-            1.0,
-            1.0,
         )
         arm!(d, 1, spec(5))
         arm!(d, 2, spec(6))
@@ -418,20 +415,29 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         # Galileo E1B: CBOC with (a1, a2) = (19, 6), levels ±25 and ±13, the table
         # Tracking.jl correlates with; the same words as gnss-m2sdr's
         # `params.cboc_table(1, 6, 19, 6)`.
-        r = M2SDRLoop.subchip_replica(GalileoE1B())
+        r = M2SDRLoop.subchip_replica(GalileoE1B(CBOC))
         @test r.supported && r.subchips == 12
+        @test r.rms ≈ get_code_amplitude(GalileoE1B(CBOC))
         @test r.subcarrier == UInt32(0x0fc0) | UInt32(0x0a95) << 12 | UInt32(12) << 24
         @test r.amplitude == 25 | 13 << 8
         @test M2SDRLoop.is_bpsk(M2SDRLoop.subchip_replica(GPSL1CA()))
-        @test !M2SDRLoop.subchip_replica(GPSL1C_P()).supported     # TMBOC: the sub-chips change per chip
-        # GNSSSignals' E1B below 12.276 MHz: BOC(1,1), ±1.
-        boc = M2SDRLoop.subchip_replica(GalileoE1B_BOC11())
+        @test !M2SDRLoop.subchip_replica(GPSL1C_P(TMBOC)).supported     # the sub-chips change per chip
+        # GNSSSignals' default E1B replica: BOC(1,1), ±1.
+        boc = M2SDRLoop.subchip_replica(GalileoE1B())
         @test boc.supported &&
               boc.subcarrier == 0b10 | UInt32(2) << 24 &&
-              boc.amplitude == 0x0101
+              boc.amplitude == 0x0101 &&
+              boc.rms == 1
+        # Every replica the gateware takes is GNSSSignals' table, so dividing out
+        # the carrier table's gain alone puts its sums on the software scale.
+        @test M2SDRLoop.CARRIER_GAIN ≈ 127.16 atol = 0.01
+        for signal in (GPSL1CA(), GalileoE1B(), GalileoE1B(CBOC))
+            @test M2SDRLoop.output_scale(signal, M2SDRLoop.subchip_replica(signal)) ≈
+                  1 / M2SDRLoop.CARRIER_GAIN
+        end
         # What the driver loads, multiplied out, is the table, every chip and sub-chip.
         emu = TDMEmulator(; n_channels = 2)
-        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GalileoE1B()); fs = FS)
+        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GalileoE1B(CBOC)); fs = FS)
         start_device!(d)
         prn = 11
         @test arm!(d, 1, e1_spec(prn, 0.0, 0.0)) == ARM_ACCEPTED
@@ -446,13 +452,13 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
                 (c.amplitude >> 8) & 0x7F
             push!(replica, chip * sign * Int(amp))
         end
-        @test replica == Int.(GalileoE1B().lut.padded[1:(4092*12), prn])
+        @test replica == Int.(GalileoE1B(CBOC).lut.padded[1:(4092*12), prn])
     end
 
     @testset "a signal the gateware cannot replicate is rejected at arm time" begin
         # Revision 1 replicates BPSK only (GNSSM2SDR.jl#16).
         emu = TDMEmulator(; n_channels = 2, revision = 1)
-        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GalileoE1B()); fs = FS)
+        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GalileoE1B(CBOC)); fs = FS)
         start_device!(d)
         @test !d.subchips
         rejected = arm!(d, 1, e1_spec(3, 0.0, 0.0))
@@ -471,22 +477,20 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             1,
             1,
             FS,
-            1.0,
-            1.0,
         )
         @test arm!(d, 1, gps) == ARM_ACCEPTED
         # TMBOC on any revision.
         emu = TDMEmulator(; n_channels = 2)
-        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GPSL1C_P()); fs = FS)
+        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GPSL1C_P(TMBOC)); fs = FS)
         start_device!(d)
-        l1c = ArmSpec(GPSL1C_P(), 3, 0.0, 0.0, 0.0, 0, E1_SHIFTS, 5, 1, 1, 1, FS, 1.0, 1.0)
+        l1c = ArmSpec(GPSL1C_P(TMBOC), 3, 0.0, 0.0, 0.0, 0, E1_SHIFTS, 5, 1, 1, 1, FS)
         @test arm!(d, 1, l1c).reason == HLP.REJECT_UNSUPPORTED_SIGNAL
     end
 
     @testset "Galileo E1B: the CBOC replica correlates" begin
         rng = MersenneTwister(5)
         emu = TDMEmulator(; n_channels = 2)
-        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GalileoE1B()); fs = FS)
+        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GalileoE1B(CBOC)); fs = FS)
         start_device!(d)
         prn, doppler, code_phase = 19, -900.0, 1234.5
         @test arm!(d, 1, e1_spec(prn, doppler, code_phase)) == ARM_ACCEPTED
@@ -504,7 +508,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
                     code_phase,
                     cn0 = 50.0,
                     rng,
-                    signal = GalileoE1B(),
+                    signal = GalileoE1B(CBOC),
                 ),
             )
             n += 4000
@@ -513,16 +517,17 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         dumps = filter(r -> !is_strobe(r), records)[2:end]
         @test length(dumps) >= 3
         for r in dumps
-            @test r.num_taps == 5 && abs(r.integrated_samples - 16000) <= 1
-            vl, l, p, e, ve = abs.(r.taps[1:5])
+            @test r.num_correlators == 5 && abs(r.num_integrated_samples - 16000) <= 1
+            vl, l, p, e, ve = abs.(r.correlator_outputs[1:5])
             @test p > max(vl, l, e, ve)
             @test abs(e - l) / p < 0.15
-            @test min(r.code_phase, 4092 - r.code_phase) < 0.3
-            # The accumulators carry the ±25/±13 replica: the signal's amplitude
-            # times the carrier table's 127 times get_code_amplitude, less the
-            # 12-bit rounding and the 4 MHz sampling of BOC(6,1).
+            @test min(r.code_phase_chips, 4092 - r.code_phase_chips) < 0.3
+            # On the software correlator's scale: the signal's amplitude times
+            # the ±25/±13 replica's RMS, get_code_amplitude, with the carrier
+            # table's gain divided out, less the 12-bit rounding and the 4 MHz
+            # sampling of BOC(6,1).
             scale =
-                p / (r.integrated_samples * amp * 127 * get_code_amplitude(GalileoE1B()))
+                p / (r.num_integrated_samples * amp * get_code_amplitude(GalileoE1B(CBOC)))
             @test 0.8 < scale < 1.05
         end
     end
@@ -548,10 +553,9 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
                 carrier_doppler_hz = doppler + 20,
                 code_doppler_hz = doppler / 1540,
                 code_phase_chips = code_phase + 0.25,
-                valid_at_sample = 0,
-                tap_sample_shifts = (-2, 0, 2),
-                num_taps = 3,
-                sampling_freq_hz = FS,
+                application_sample_index = 0,
+                correlator_sample_offsets = (-2, 0, 2),
+                num_correlators = 3,
             ),
         )
         try_publish!(
@@ -564,14 +568,13 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
                 carrier_doppler_hz = 3000.0,
                 code_doppler_hz = 0.0,
                 code_phase_chips = 0.0,
-                valid_at_sample = 0,
-                tap_sample_shifts = (-2, 0, 2),
-                num_taps = 3,
-                sampling_freq_hz = FS,
+                application_sample_index = 0,
+                correlator_sample_offsets = (-2, 0, 2),
+                num_correlators = 3,
             ),
         )
         n = 0
-        states = HLP.EpochStateEvent[]
+        states = HLP.LoopStateEvent[]
         for block = 1:1500
             feed!(emu, synthetic(4000, n; prn, doppler, code_phase, cn0 = 45.0, rng))
             n += 4000
@@ -580,8 +583,8 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             while true
                 status, view, _ = peek!(ring, EventTag)
                 status === :empty && break
-                if view.tag.kind == HLP.EVENT_EPOCH_STATE
-                    push!(states, payload(HLP.EpochStateEvent, ring, view))
+                if view.tag.kind == HLP.EVENT_LOOP_STATE
+                    push!(states, payload(HLP.LoopStateEvent, ring, view))
                 end
                 commit!(ring, view)
             end
@@ -592,15 +595,15 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             end
         end
         @test d.channels[1].state == CH_RUNNING
-        @test core.words_committed > 1000
+        @test core.nco_commands_committed > 1000
         @test core.lost_record_gaps == 0
         last_states = states[(end-200):end]
         @test all(s -> abs(s.carrier_doppler_hz - doppler) < 5, last_states)
-        cn0 = 10log10(last_states[end].cn0_linear_hz)
+        cn0 = last_states[end].cn0_dbhz
         @test 41 < cn0 < 49
-        # The code phase the loop keeps is the satellite's, at the epoch boundary.
+        # The code phase the loop keeps is the satellite's, at the NCO update boundary.
         s = last_states[end]
-        @test s.flags & HLP.STATE_CODE_PHASE_ANCHORED != 0
+        @test s.flags & HLP.STATE_CODE_PHASE_KNOWN != 0
     end
 
     @testset "litepcie ioctl numbers" begin
@@ -768,8 +771,6 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             1,
             1,
             FS,
-            1.0,
-            1.0,
         )
         arm!(d, 1, spec)
         records = DeviceRecord[]
@@ -813,10 +814,10 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         @test M2SDRLoop.parse_options(["--csr=a.csv", "--help", "--x=y=z"]) ==
               Dict("csr" => "a.csv", "help" => "", "x" => "y=z")
         @test isnothing(M2SDRLoop.parse_options(["--csr=a.csv", "positional"]))
-        opts = M2SDRLoop.parse_options(["--fs=2e6", "--epoch=2000"])
+        opts = M2SDRLoop.parse_options(["--fs=2e6", "--nco-update-interval=2000"])
         @test M2SDRLoop.option_float(opts, "fs", 4e6) == 2e6
         @test M2SDRLoop.option_float(opts, "seconds", 0.0) == 0.0
-        @test M2SDRLoop.option_int(opts, "epoch", 4000) == 2000
+        @test M2SDRLoop.option_int(opts, "nco-update-interval", 4000) == 2000
         @test M2SDRLoop.option_int(opts, "strobe", 1000) == 1000
         @test M2SDRLoop.option(opts, "segment", "/dev/shm/x") == "/dev/shm/x"
         for args in (["--help"], ["--fs=4e6"], ["--csr=a.csv", "positional"])
@@ -832,8 +833,8 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         out = joinpath(dir, "out.txt")
         for (signals, fs) in (
             ("GPSL1CA", 4e6),
-            ("GPSL1CA,GalileoE1B", 12.5e6),
-            ("GPSL1CA,GalileoE1B_BOC11", 4e6),
+            ("GPSL1CA,GalileoE1B_CBOC", 12.5e6),
+            ("GPSL1CA,GalileoE1B", 4e6),
         )
             args = [
                 "--csr=$csr",
@@ -860,7 +861,8 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             M2SDRLoop.serve(d, (GPSL1CA(),), path, 4000, 0.3, 0.1, 0)
         end
         lines = readlines(out)
-        @test lines[1:6] == ["segment", path, "channels", "4", "epoch_length", "4000"]
+        @test lines[1:6] ==
+              ["segment", path, "channels", "4", "nco_update_interval_samples", "4000"]
         # A status block every 0.1 s and one when the loop stops.
         @test count(==("sample_count"), lines) >= 2
         @test "record_age_overflow_count" in lines && "gc_pauses" in lines
@@ -872,7 +874,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
     @testset "closed loop: Galileo E1B, its C/N₀ against a GPS noise reference" begin
         rng = MersenneTwister(6)
         emu = TDMEmulator(; n_channels = 4)
-        signals = (GPSL1CA(), GalileoE1B())
+        signals = (GPSL1CA(), GalileoE1B(CBOC))
         d = TDMDriver(emu, emulator_regs(), signals; fs = FS)
         start_device!(d)
         seg = create_segment(
@@ -881,7 +883,8 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         )
         core = LoopCore(d, signals, seg)
         prn, doppler, code_phase = 4, 1730.0, 2000.0
-        # As GNSSReceiver arms it: the code amplitude is GNSSSignals' Int8 one.
+        # The arm declares no amplitudes: the driver brings the ±25/±13
+        # replica's sums onto the software correlator's scale.
         try_publish!(
             command_ring(seg),
             CommandTag(HLP.COMMAND_ARM, 1, 1),
@@ -891,11 +894,9 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
                 carrier_doppler_hz = doppler - 15,
                 code_doppler_hz = doppler / 1540,
                 code_phase_chips = code_phase + 0.1,
-                valid_at_sample = 0,
-                tap_sample_shifts = E1_SHIFTS,
-                num_taps = 5,
-                sampling_freq_hz = FS,
-                code_amplitude = get_code_amplitude(GalileoE1B()),
+                application_sample_index = 0,
+                correlator_sample_offsets = E1_SHIFTS,
+                num_correlators = 5,
             ),
         )
         try_publish!(
@@ -908,14 +909,13 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
                 carrier_doppler_hz = 3000.0,
                 code_doppler_hz = 0.0,
                 code_phase_chips = 0.0,
-                valid_at_sample = 0,
-                tap_sample_shifts = (-2, 0, 2),
-                num_taps = 3,
-                sampling_freq_hz = FS,
+                application_sample_index = 0,
+                correlator_sample_offsets = (-2, 0, 2),
+                num_correlators = 3,
             ),
         )
         n = 0
-        states = HLP.EpochStateEvent[]
+        states = HLP.LoopStateEvent[]
         for block = 1:1500
             feed!(
                 emu,
@@ -927,7 +927,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
                     code_phase,
                     cn0 = 45.0,
                     rng,
-                    signal = GalileoE1B(),
+                    signal = GalileoE1B(CBOC),
                 ),
             )
             n += 4000
@@ -937,8 +937,8 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
                 while true
                     status, view, _ = peek!(ring, EventTag)
                     status === :empty && break
-                    if ch == 1 && view.tag.kind == HLP.EVENT_EPOCH_STATE
-                        push!(states, payload(HLP.EpochStateEvent, ring, view))
+                    if ch == 1 && view.tag.kind == HLP.EVENT_LOOP_STATE
+                        push!(states, payload(HLP.LoopStateEvent, ring, view))
                     end
                     commit!(ring, view)
                 end
@@ -949,7 +949,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         last_states = states[(end-100):end]
         @test all(s -> abs(s.carrier_doppler_hz - doppler) < 5, last_states)
         # The ±25/±13 replica's amplitude is divided out: C/N₀ is the satellite's.
-        cn0 = 10log10(last_states[end].cn0_linear_hz)
+        cn0 = last_states[end].cn0_dbhz
         @test 41 < cn0 < 49
     end
 end
