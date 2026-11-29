@@ -2,7 +2,21 @@ using Test
 using Random
 using M2SDRLoop
 using M2SDRLoop:
-    CH_RUNNING, CH_PENDING, CH_FAILED, KIND_DUMP, KIND_STROBE, KIND_PAD, emulator_regs
+    CH_RUNNING,
+    CH_PENDING,
+    CH_FAILED,
+    KIND_DUMP,
+    KIND_STROBE,
+    KIND_PAD,
+    emulator_regs,
+    DMAWriterStream,
+    TDMRegs,
+    TDMRecord,
+    decode_record,
+    decode_capabilities,
+    correlator_layout,
+    reg_read,
+    reg_write
 using HardwareLoopCore
 using HardwareLoopProtocol
 using GNSSSignals
@@ -11,7 +25,7 @@ const HLP = HardwareLoopProtocol
 const FS = 4e6
 const L1 = 1575.42e6
 
-# A satellite on one antenna: `signal` (GPS L1 C/A unless given) `prn` at
+# A satellite on one RF input: `signal` (GPS L1 C/A unless given) `prn` at
 # `doppler` (Hz) and `code_phase` (chips at sample 0), at `cn0` dBHz in
 # unit-variance-per-component noise scaled by `sigma`, quantised to the
 # AD9361's 12 bits. A CBOC code is GNSSSignals' float one, of unit power.
@@ -43,7 +57,7 @@ function synthetic(
 end
 
 new_driver(emu; kwargs...) =
-    TDMDriver(emu, emulator_regs(), (GPSL1CA(),); fs = FS, kwargs...)
+    TDMDriver(emu, emulator_regs(), (GPSL1CA(),); sampling_frequency_hz = FS, kwargs...)
 
 # A `csr.csv` with the emulator's register layout, as LiteX writes it.
 function write_csr_csv(
@@ -114,24 +128,26 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
 )
 
 @testset "M2SDRLoop" begin
-    @testset "capabilities and tap layouts" begin
+    @testset "capabilities and correlator layouts" begin
         caps = decode_capabilities(
             UInt32(24) | UInt32(25) << 8 | UInt32(5) << 16 | UInt32(32) << 20 |
             UInt32(12) << 26,
         )
         @test caps.num_channels == 24 &&
               caps.num_slots == 25 &&
-              caps.max_taps == 5 &&
+              caps.max_correlators == 5 &&
               caps.code_words == 4096
-        @test tap_layout((Int32(-2), Int32(0), Int32(2), Int32(0), Int32(0)), 3) ==
+        @test correlator_layout((Int32(-2), Int32(0), Int32(2), Int32(0), Int32(0)), 3) ==
               (2, (4, 2, 0, 0, 0), 4)
-        @test tap_layout((Int32(-4), Int32(-2), Int32(0), Int32(2), Int32(4)), 5) ==
+        @test correlator_layout((Int32(-4), Int32(-2), Int32(0), Int32(2), Int32(4)), 5) ==
               (4, (8, 6, 4, 2, 0), 8)
-        @test isnothing(tap_layout((Int32(-40), Int32(0), Int32(2), Int32(0), Int32(0)), 3))
+        @test isnothing(
+            correlator_layout((Int32(-40), Int32(0), Int32(2), Int32(0), Int32(0)), 3),
+        )
     end
 
     @testset "the driver refuses a gateware that is not the TDM correlator" begin
-        emu = TDMEmulator(; n_channels = 4)
+        emu = TDMEmulator(; num_channels = 4)
         reg_write(emu, emulator_regs().id, 0x12345678)
         @test_throws ArgumentError new_driver(emu)
         @test_throws ArgumentError TDMEmulator(; revision = 3)
@@ -146,23 +162,23 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             UInt32(0),
         )
         @test_throws ArgumentError TDMDriver(
-            TDMEmulator(; n_channels = 4),
+            TDMEmulator(; num_channels = 4),
             stale,
             (GPSL1CA(),);
-            fs = FS,
+            sampling_frequency_hz = FS,
         )
         # Revision 1 without them is fine.
         @test !TDMDriver(
-            TDMEmulator(; n_channels = 4, revision = 1),
+            TDMEmulator(; num_channels = 4, revision = 1),
             stale,
             (GPSL1CA(),);
-            fs = FS,
+            sampling_frequency_hz = FS,
         ).subchips
     end
 
     @testset "arm, confirm, records, word, release" begin
         rng = MersenneTwister(1)
-        emu = TDMEmulator(; n_channels = 4)
+        emu = TDMEmulator(; num_channels = 4)
         d = new_driver(emu)
         start_device!(d)
         prn, doppler, code_phase = 7, 1200.0, 100.25
@@ -191,10 +207,10 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         end
         @test d.channels[2].state == CH_RUNNING
         start = assignment_start(d, 2)
-        @test start == d.arm_lead_samples + 4      # start + the three-tap warm-up
+        @test start == d.arm_lead_samples + 4      # start + the three-correlator warm-up
         dumps = filter(r -> !is_strobe(r), records)
         strobes = filter(is_strobe, records)
-        @test length(strobes) == n ÷ d.strobe_period
+        @test length(strobes) == n ÷ d.strobe_period_samples
         @test all(r -> r.channel == 2 && r.prn == prn && r.num_correlators == 3, dumps)
         # Records tile the axis from the assignment start, one code period each.
         @test first(dumps).sample_index - first(dumps).num_integrated_samples == start
@@ -219,9 +235,9 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         @test 0.95 < sum(gains) / length(gains) < 1.05
         # An NCO command changes the carrier: 1 kHz off, the prompt nulls over 1 ms.
         @test write_nco_command!(d, 2, doppler + 1000.0, doppler / 1540)
-        before = d.words_written
+        before = d.nco_commands_written
         @test write_nco_command!(d, 2, doppler + 1000.0, doppler / 1540)  # unchanged: no CSR writes
-        @test d.words_written == before
+        @test d.nco_commands_written == before
         empty!(records)
         feed!(emu, synthetic(12000, n; prn, doppler, code_phase, cn0 = 50.0, rng))
         n += 12000
@@ -239,7 +255,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
     end
 
     @testset "a start that passes before the arm lands is re-scheduled" begin
-        emu = TDMEmulator(; n_channels = 2)
+        emu = TDMEmulator(; num_channels = 2)
         d = new_driver(emu; arm_lead_samples = 10)
         start_device!(d)
         spec = ArmSpec(
@@ -276,19 +292,19 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
             end == 2
         end
         # E1B as CBOC below the rate the receiver can generate it at.
-        @test M2SDRLoop.cboc_min_fs(GalileoE1B(CBOC)) ≈ 12.276e6
+        @test M2SDRLoop.cboc_min_sampling_frequency(GalileoE1B(CBOC)) ≈ 12.276e6
         @test redirect_stderr(devnull) do
             M2SDRLoop.loop_main([
                 "--csr=/nonexistent/csr.csv",
                 "--signals=GPSL1CA,GalileoE1B_CBOC",
-                "--fs=4e6",
+                "--sampling-frequency=4e6",
             ])
         end == 2
     end
 
     @testset "a dump of a pending assignment confirms it" begin
         rng = MersenneTwister(2)
-        emu = TDMEmulator(; n_channels = 2)
+        emu = TDMEmulator(; num_channels = 2)
         d = new_driver(emu)
         start_device!(d)
         spec = ArmSpec(
@@ -324,9 +340,9 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
 
     @testset "strobes on the period's multiples; records over lost samples flagged" begin
         rng = MersenneTwister(4)
-        emu = TDMEmulator(; n_channels = 4)
+        emu = TDMEmulator(; num_channels = 4)
         @test decode_capabilities(reg_read(emu, emulator_regs().caps)).num_slots == 7
-        d = new_driver(emu; arm_lead_samples = 100)   # strobe period fs / 4000 = 1000
+        d = new_driver(emu; arm_lead_samples = 100)   # strobe period FS / 4000 = 1000
         start_device!(d)
         # Start off the period's multiples, lose 3 333 samples mid-way.
         emu.sample_index = 123_456
@@ -381,7 +397,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
     end
 
     @testset "the code cache loads each PRN once" begin
-        emu = TDMEmulator(; n_channels = 4)
+        emu = TDMEmulator(; num_channels = 4)
         d = new_driver(emu)
         start_device!(d)
         spec(prn) = ArmSpec(
@@ -437,8 +453,13 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
                   get_code_amplitude(signal)
         end
         # What the driver loads, multiplied out, is the table, every chip and sub-chip.
-        emu = TDMEmulator(; n_channels = 2)
-        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GalileoE1B(CBOC)); fs = FS)
+        emu = TDMEmulator(; num_channels = 2)
+        d = TDMDriver(
+            emu,
+            emulator_regs(),
+            (GPSL1CA(), GalileoE1B(CBOC));
+            sampling_frequency_hz = FS,
+        )
         start_device!(d)
         prn = 11
         @test arm!(d, 1, e1_spec(prn, 0.0, 0.0)) == ARM_ACCEPTED
@@ -458,8 +479,13 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
 
     @testset "a signal the gateware cannot replicate is rejected at arm time" begin
         # Revision 1 replicates BPSK only (GNSSM2SDR.jl#16).
-        emu = TDMEmulator(; n_channels = 2, revision = 1)
-        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GalileoE1B(CBOC)); fs = FS)
+        emu = TDMEmulator(; num_channels = 2, revision = 1)
+        d = TDMDriver(
+            emu,
+            emulator_regs(),
+            (GPSL1CA(), GalileoE1B(CBOC));
+            sampling_frequency_hz = FS,
+        )
         start_device!(d)
         @test !d.subchips
         rejected = arm!(d, 1, e1_spec(3, 0.0, 0.0))
@@ -481,8 +507,13 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         )
         @test arm!(d, 1, gps) == ARM_ACCEPTED
         # TMBOC on any revision.
-        emu = TDMEmulator(; n_channels = 2)
-        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GPSL1C_P(TMBOC)); fs = FS)
+        emu = TDMEmulator(; num_channels = 2)
+        d = TDMDriver(
+            emu,
+            emulator_regs(),
+            (GPSL1CA(), GPSL1C_P(TMBOC));
+            sampling_frequency_hz = FS,
+        )
         start_device!(d)
         l1c = ArmSpec(GPSL1C_P(TMBOC), 3, 0.0, 0.0, 0.0, 0, E1_SHIFTS, 5, 1, 1, 1, FS)
         @test arm!(d, 1, l1c).reason == HLP.REJECT_UNSUPPORTED_SIGNAL
@@ -490,8 +521,13 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
 
     @testset "Galileo E1B: the CBOC replica correlates" begin
         rng = MersenneTwister(5)
-        emu = TDMEmulator(; n_channels = 2)
-        d = TDMDriver(emu, emulator_regs(), (GPSL1CA(), GalileoE1B(CBOC)); fs = FS)
+        emu = TDMEmulator(; num_channels = 2)
+        d = TDMDriver(
+            emu,
+            emulator_regs(),
+            (GPSL1CA(), GalileoE1B(CBOC));
+            sampling_frequency_hz = FS,
+        )
         start_device!(d)
         prn, doppler, code_phase = 19, -900.0, 1234.5
         @test arm!(d, 1, e1_spec(prn, doppler, code_phase)) == ARM_ACCEPTED
@@ -535,7 +571,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
 
     @testset "closed loop: HardwareLoopCore through the driver and the emulator" begin
         rng = MersenneTwister(3)
-        emu = TDMEmulator(; n_channels = 4)
+        emu = TDMEmulator(; num_channels = 4)
         d = new_driver(emu)
         start_device!(d)
         seg = create_segment(
@@ -694,10 +730,10 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         @test M2SDRLoop.dma_wait(io, 0) == false
         @test M2SDRLoop.dma_close!(io) === io
         # A recorded TDM-correlator identity is enough for the driver.
-        emu = TDMEmulator(; n_channels = 4)
+        emu = TDMEmulator(; num_channels = 4)
         reg_write(io, regs.id, reg_read(emu, regs.id))
         reg_write(io, regs.caps, reg_read(emu, regs.caps))
-        d = TDMDriver(io, (GPSL1CA(),); fs = FS)
+        d = TDMDriver(io, (GPSL1CA(),); sampling_frequency_hz = FS)
         @test length(d.channels) == 4 && d.dma_buffer_size == 512
         # The record stream refuses a device that is not litepcie, and cleans up.
         @test_throws SystemError start_device!(d)
@@ -735,7 +771,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
     end
 
     @testset "start and stop keep the receiver's tag bit" begin
-        emu = TDMEmulator(; n_channels = 2)
+        emu = TDMEmulator(; num_channels = 2)
         r = emulator_regs()
         reg_write(emu, r.control, M2SDRLoop.CONTROL_TAG)
         d = new_driver(emu)
@@ -749,7 +785,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
     end
 
     @testset "the sample count across the 32-bit wrap" begin
-        emu = TDMEmulator(; n_channels = 2)
+        emu = TDMEmulator(; num_channels = 2)
         emu.sample_index = 2^32 - 1000
         d = new_driver(emu)
         start_device!(d)
@@ -760,7 +796,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
 
     @testset "padding and dumps of no live assignment are skipped" begin
         rng = MersenneTwister(6)
-        emu = TDMEmulator(; n_channels = 2)
+        emu = TDMEmulator(; num_channels = 2)
         d = new_driver(emu)
         start_device!(d)
         spec = ArmSpec(
@@ -804,7 +840,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         ]
         @test length(offsets) >= 2
         emu.out[offsets[1]+4] = 0xFF                    # channel 255
-        emu.out[offsets[2]+7] ⊻= 0x80                   # assign_id
+        emu.out[offsets[2]+7] ⊻= 0x80                   # assignment_id
         foreach(o -> emu.out[o+4] = 0xFF, offsets[3:end])
         append!(emu.out, zeros(UInt8, 64))              # a padding block
         before = d.stale_records
@@ -819,13 +855,17 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         @test M2SDRLoop.parse_options(["--csr=a.csv", "--help", "--x=y=z"]) ==
               Dict("csr" => "a.csv", "help" => "", "x" => "y=z")
         @test isnothing(M2SDRLoop.parse_options(["--csr=a.csv", "positional"]))
-        opts = M2SDRLoop.parse_options(["--fs=2e6", "--nco-update-interval=2000"])
-        @test M2SDRLoop.option_float(opts, "fs", 4e6) == 2e6
+        opts = M2SDRLoop.parse_options([
+            "--sampling-frequency=2e6",
+            "--nco-update-interval=2000",
+        ])
+        @test M2SDRLoop.option_float(opts, "sampling-frequency", 4e6) == 2e6
         @test M2SDRLoop.option_float(opts, "seconds", 0.0) == 0.0
         @test M2SDRLoop.option_int(opts, "nco-update-interval", 4000) == 2000
-        @test M2SDRLoop.option_int(opts, "strobe", 1000) == 1000
+        @test M2SDRLoop.option_int(opts, "strobe-period", 1000) == 1000
         @test M2SDRLoop.option(opts, "segment", "/dev/shm/x") == "/dev/shm/x"
-        for args in (["--help"], ["--fs=4e6"], ["--csr=a.csv", "positional"])
+        for args in
+            (["--help"], ["--sampling-frequency=4e6"], ["--csr=a.csv", "positional"])
             @test redirect_stderr(() -> loop_main(args), devnull) == 2
         end
         @test !M2SDRLoop.pin_thread!(-1) && !M2SDRLoop.pin_thread!(1024)
@@ -836,7 +876,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         csr = write_csr_csv(joinpath(dir, "csr.csv"))
         not_a_device = touch(joinpath(dir, "m2sdr0"))
         out = joinpath(dir, "out.txt")
-        for (signals, fs) in (
+        for (signals, sampling_freq) in (
             ("GPSL1CA", 4e6),
             ("GPSL1CA,GalileoE1B_CBOC", 12.5e6),
             ("GPSL1CA,GalileoE1B", 4e6),
@@ -845,7 +885,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
                 "--csr=$csr",
                 "--csr-device=$not_a_device",
                 "--signals=$signals",
-                "--fs=$fs",
+                "--sampling-frequency=$sampling_freq",
                 "--core=-1",
                 "--fifo=1000",
             ]
@@ -856,7 +896,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
     end
 
     @testset "gnss_loop's service loop over the emulator" begin
-        emu = TDMEmulator(; n_channels = 4)
+        emu = TDMEmulator(; num_channels = 4)
         d = new_driver(emu)
         start_device!(d)
         dir = mktempdir()
@@ -867,7 +907,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         end
         lines = readlines(out)
         @test lines[1:6] ==
-              ["segment", path, "channels", "4", "nco_update_interval_samples", "4000"]
+              ["segment", path, "num_channels", "4", "nco_update_interval_samples", "4000"]
         # A status block every 0.1 s and one when the loop stops.
         @test count(==("sample_count"), lines) >= 2
         @test "record_age_overflow_count" in lines && "gc_pauses" in lines
@@ -879,9 +919,9 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
 
     @testset "closed loop: Galileo E1B, its C/N₀ against a GPS noise reference" begin
         rng = MersenneTwister(6)
-        emu = TDMEmulator(; n_channels = 4)
+        emu = TDMEmulator(; num_channels = 4)
         signals = (GPSL1CA(), GalileoE1B(CBOC))
-        d = TDMDriver(emu, emulator_regs(), signals; fs = FS)
+        d = TDMDriver(emu, emulator_regs(), signals; sampling_frequency_hz = FS)
         start_device!(d)
         seg = create_segment(
             nothing,

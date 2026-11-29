@@ -2,7 +2,7 @@
 # downconversion and correlation on the board, the loops in `gnss_loop`.
 #
 #   julia --project=examples -e 'using Pkg; Pkg.instantiate()'    # once
-#   julia -t 4,1 --project=examples examples/receiver.jl CSR_CSV [seconds] [antenna]
+#   julia -t 4,1 --project=examples examples/receiver.jl CSR_CSV [seconds] [rf_input]
 #
 # The RF front end must be configured first, e.g.
 #   m2sdr_rf --sample-rate 4e6 --bandwidth 4e6 --rx-freq 1575.42e6 --rx-gain 60 --channel-layout 2t2r
@@ -11,24 +11,28 @@ using Geodesy: LLAfromECEF, wgs84
 
 const CSR = ARGS[1]
 const SECONDS = length(ARGS) >= 2 ? parse(Float64, ARGS[2]) : 300.0
-const ANTENNA = length(ARGS) >= 3 ? parse(Int, ARGS[3]) : 2
+const RF_INPUT = length(ARGS) >= 3 ? parse(Int, ARGS[3]) : 2
 const RECORDER = get(ENV, "M2SDR_RECORD", "m2sdr_record")
 const SEGMENT = "/dev/shm/gnss-loop-m2sdr0"
 const LOG = get(ENV, "GNSS_LOOP_LOG", "/tmp/gnss_loop.log")
 
 function main()
-    raw =
-        start_raw_stream(; csr = CSR, chunk = 4000, antenna = ANTENNA, recorder = RECORDER)
+    raw = start_raw_stream(;
+        csr = CSR,
+        chunk = 4000,
+        rf_input = RF_INPUT,
+        recorder = RECORDER,
+    )
     loop = HardwareLoop(
         SEGMENT;
-        spawn = gnss_loop_command(; csr = CSR, antenna = ANTENNA, log = LOG),
+        spawn = gnss_loop_command(; csr = CSR, rf_input = RF_INPUT, log = LOG),
     )
     data = receive(
         loop,
         raw.channel,
         GPSL1CA(),
         4e6u"Hz";
-        device_sample_origin = () -> device_sample_origin(raw),
+        sample_index_offset = () -> sample_index_offset(raw),
         acquire_every = 10u"s",
         acquisition_doppler_resolution = 100u"Hz",
         debug = get(ENV, "GNSS_DEBUG", "0") == "1",

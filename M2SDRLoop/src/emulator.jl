@@ -26,11 +26,11 @@ mutable struct EmuChannel
     code_length::Int
     code_base::Int
     lead::Int
-    offsets::NTuple{MAX_TAPS,Int}
-    num_taps::Int
+    history_offsets::NTuple{MAX_CORRELATORS,Int}
+    num_correlators::Int
     warmup::Int
-    antenna::Int
-    assign_id::UInt16
+    rf_input::Int    # 1 = RX1, 2 = RX2
+    assignment_id::UInt16
     subcarrier::UInt32
     amplitude::UInt32
     # Pending start.
@@ -46,14 +46,14 @@ mutable struct EmuChannel
     carrier_phase::UInt32
     code_chip::Int
     code_frac::UInt32
-    hist_rep::UInt32
-    hist_wrap::UInt32
-    hist_lvl::UInt32
-    integ::Int
-    warm::Int
-    sat::Bool
+    replica_sign_history::UInt32
+    code_wrap_history::UInt32
+    replica_level_history::UInt32
+    num_integrated_samples::Int
+    warmup_left::Int
+    saturated::Bool
     lost::Bool                   # the sample index jumped since the last dump
-    acc::MVector{10,Int64}
+    accumulators::MVector{10,Int64}
 end
 
 EmuChannel() = EmuChannel(
@@ -62,10 +62,10 @@ EmuChannel() = EmuChannel(
     1023,
     0,
     0,
-    ntuple(_ -> 0, Val(MAX_TAPS)),
+    ntuple(_ -> 0, Val(MAX_CORRELATORS)),
     3,
     0,
-    0,
+    1,
     0x0000,
     SUBCARRIER_BPSK,
     AMPLITUDE_UNIT,
@@ -90,11 +90,12 @@ EmuChannel() = EmuChannel(
 )
 
 """
-    TDMEmulator(; n_channels = 8, code_words = 4096, revision = 2)
+    TDMEmulator(; num_channels = 8, code_words = 4096, revision = 2)
 
 The TDM correlator in software (`revision = 1`: one that reports the
-interface revision without the sub-chip replica, to try the driver against). `feed!(emu, samples0, samples1)` correlates one
-block of complex samples per antenna (12-bit integers, as the AD9361 delivers)
+interface revision without the sub-chip replica, to try the driver against).
+`feed!(emu, rx1, rx2)` correlates one block of complex samples per RF input
+(12-bit integers, as the AD9361 delivers)
 and queues the records for the driver to read.
 """
 mutable struct TDMEmulator <: TDMIO
@@ -115,7 +116,7 @@ mutable struct TDMEmulator <: TDMIO
 end
 
 function TDMEmulator(;
-    n_channels::Integer = 8,
+    num_channels::Integer = 8,
     code_words::Integer = 4096,
     revision::Integer = 2,
 )
@@ -126,12 +127,12 @@ function TDMEmulator(;
     regs[31] = SUBCARRIER_BPSK
     regs[32] = AMPLITUDE_UNIT
     regs[2] =
-        UInt32(n_channels) | UInt32(max(n_channels + 1, WRITEBACK_STAGE)) << 8 |
-        UInt32(MAX_TAPS) << 16 | UInt32(HISTORY) << 20 |
+        UInt32(num_channels) | UInt32(max(num_channels + 1, WRITEBACK_STAGE)) << 8 |
+        UInt32(MAX_CORRELATORS) << 16 | UInt32(HISTORY) << 20 |
         UInt32(trailing_zeros(code_words)) << 26
     TDMEmulator(
         regs,
-        [EmuChannel() for _ = 1:n_channels],
+        [EmuChannel() for _ = 1:num_channels],
         zeros(UInt32, code_words),
         CARRIER_COS,
         CARRIER_SIN,
@@ -207,12 +208,13 @@ function _command!(emu::TDMEmulator, op::Int, ch::Int)
         misc = reg(emu, _EMU.s_misc)
         c.code_length = Int(reg(emu, _EMU.s_code_length) & 0xFFFFF)
         c.code_base = Int(reg(emu, _EMU.s_code_base) & 0xFFFF)
-        c.offsets = ntuple(k -> Int((taps >> (5 * (k - 1))) & 0x1F), Val(MAX_TAPS))
-        c.num_taps = Int((taps >> 25) & 0x7)
+        c.history_offsets =
+            ntuple(k -> Int((taps >> (5 * (k - 1))) & 0x1F), Val(MAX_CORRELATORS))
+        c.num_correlators = Int((taps >> 25) & 0x7)
         c.lead = Int(misc & 0x1F)
         c.warmup = Int((misc >> 5) & 0x1F)
-        c.antenna = Int((misc >> 10) & 0x1)
-        c.assign_id = UInt16(misc >> 16)
+        c.rf_input = Int((misc >> 10) & 0x1) + 1
+        c.assignment_id = UInt16(misc >> 16)
         c.subcarrier = reg(emu, _EMU.s_subcarrier)
         c.amplitude = reg(emu, _EMU.s_amplitude)
         c.start =
@@ -251,23 +253,23 @@ end
 # ── The engine ───────────────────────────────────────────────────────────────
 
 """
-    feed!(emu, antenna0, antenna1 = antenna0) -> emu
+    feed!(emu, rx1, rx2 = rx1) -> emu
 
-Correlate one block of samples (`Complex{<:Integer}`, 12-bit range) per antenna.
+Correlate one block of samples (`Complex{<:Integer}`, 12-bit range) per RF input.
 """
-function feed!(emu::TDMEmulator, a0::AbstractVector, a1::AbstractVector = a0)
+function feed!(emu::TDMEmulator, rx1::AbstractVector, rx2::AbstractVector = rx1)
     control = reg(emu, _EMU.control)
     (control & CONTROL_ENABLE) == 0 && return emu
     period = Int64(reg(emu, _EMU.strobe_period))
     records_on = (control & CONTROL_RECORDS) != 0 && emu.dma_open
-    @inbounds for k in eachindex(a0)
+    @inbounds for k in eachindex(rx1)
         n = emu.sample_index
-        s0 = a0[k]
-        s1 = a1[k]
+        s1 = rx1[k]
+        s2 = rx2[k]
         gap = emu.last_n >= 0 && n != emu.last_n + 1
         emu.last_n = n
         for (i, c) in enumerate(emu.channels)
-            rec = _step_channel!(emu, c, n, c.antenna == 0 ? s0 : s1, gap)
+            rec = _step_channel!(emu, c, n, c.rf_input == 1 ? s1 : s2, gap)
             rec && records_on && _emit_dump!(emu, i - 1, c, n)
             rec && _clear_after_dump!(c)
         end
@@ -305,14 +307,14 @@ function _step_channel!(emu::TDMEmulator, c::EmuChannel, n::Int64, sample, gap::
             c.carrier_phase = c.p_carrier_phase
             c.code_chip = c.p_code_chip
             c.code_frac = c.p_code_frac
-            c.hist_rep = 0x00000000
-            c.hist_wrap = 0x00000000
-            c.hist_lvl = 0x00000000
-            c.integ = 0
-            c.warm = c.warmup
-            c.sat = false
+            c.replica_sign_history = 0x00000000
+            c.code_wrap_history = 0x00000000
+            c.replica_level_history = 0x00000000
+            c.num_integrated_samples = 0
+            c.warmup_left = c.warmup
+            c.saturated = false
             c.lost = false
-            fill!(c.acc, 0)
+            fill!(c.accumulators, 0)
             gap = false              # samples lost before the start do not concern it
             c.enabled = true
             c.pending = false
@@ -347,32 +349,32 @@ function _step_channel!(emu::TDMEmulator, c::EmuChannel, n::Int64, sample, gap::
     chip = c.code_chip + Int(total >> 32)
     wrap = chip == c.code_length
     c.code_chip = wrap ? 0 : chip
-    c.hist_rep = (c.hist_rep << 1) | bit
-    c.hist_wrap = (c.hist_wrap << 1) | UInt32(wrap)
-    c.hist_lvl = (c.hist_lvl << 1) | level
-    prompt_wrap = ((c.hist_wrap >> c.lead) & 0x1) != 0
-    if c.warm > 0
-        c.warm -= 1
+    c.replica_sign_history = (c.replica_sign_history << 1) | bit
+    c.code_wrap_history = (c.code_wrap_history << 1) | UInt32(wrap)
+    c.replica_level_history = (c.replica_level_history << 1) | level
+    prompt_wrap = ((c.code_wrap_history >> c.lead) & 0x1) != 0
+    if c.warmup_left > 0
+        c.warmup_left -= 1
         return false
     end
-    for t = 1:c.num_taps
-        negative = ((c.hist_rep >> c.offsets[t]) & 0x1) != 0
-        high = ((c.hist_lvl >> c.offsets[t]) & 0x1) != 0
+    for t = 1:c.num_correlators
+        negative = ((c.replica_sign_history >> c.history_offsets[t]) & 0x1) != 0
+        high = ((c.replica_level_history >> c.history_offsets[t]) & 0x1) != 0
         amp = Int((c.amplitude >> (high ? 0 : 8)) & 0x7F)
-        vi, si1 = _saturate32(c.acc[2t-1] + (negative ? -amp * bb_i : amp * bb_i))
-        vq, sq1 = _saturate32(c.acc[2t] + (negative ? -amp * bb_q : amp * bb_q))
-        c.acc[2t-1] = vi
-        c.acc[2t] = vq
-        c.sat |= si1 | sq1
+        vi, si1 = _saturate32(c.accumulators[2t-1] + (negative ? -amp * bb_i : amp * bb_i))
+        vq, sq1 = _saturate32(c.accumulators[2t] + (negative ? -amp * bb_q : amp * bb_q))
+        c.accumulators[2t-1] = vi
+        c.accumulators[2t] = vq
+        c.saturated |= si1 | sq1
     end
-    c.integ += 1
+    c.num_integrated_samples += 1
     prompt_wrap
 end
 
 function _clear_after_dump!(c::EmuChannel)
-    fill!(c.acc, 0)
-    c.integ = 0
-    c.sat = false
+    fill!(c.accumulators, 0)
+    c.num_integrated_samples = 0
+    c.saturated = false
     c.lost = false
     nothing
 end
@@ -386,19 +388,21 @@ end
 function _emit_dump!(emu::TDMEmulator, channel::Int, c::EmuChannel, n::Int64)
     w0 =
         UInt64(RECORD_MAGIC) | UInt64(RECORD_VERSION) << 16 | UInt64(KIND_DUMP) << 20 |
-        UInt64(channel) << 24 | UInt64(c.num_taps) << 32 | UInt64(c.antenna) << 35 |
-        UInt64((c.sat ? FLAG_SATURATED : 0x00) | (c.lost ? FLAG_SAMPLE_OVERFLOW : 0x00)) <<
-        36 | UInt64(c.assign_id) << 48
+        UInt64(channel) << 24 | UInt64(c.num_correlators) << 32 |
+        UInt64(c.rf_input - 1) << 35 |
+        UInt64(
+            (c.saturated ? FLAG_SATURATED : 0x00) | (c.lost ? FLAG_SAMPLE_OVERFLOW : 0x00),
+        ) << 36 | UInt64(c.assignment_id) << 48
     w1 = UInt64(n + 1) & 0xFFFFFFFFFFFF
     w2 =
-        UInt64(c.integ & 0xFFFFFF) | UInt64(c.code_chip & 0xFFFFF) << 24 |
+        UInt64(c.num_integrated_samples & 0xFFFFFF) | UInt64(c.code_chip & 0xFFFFF) << 24 |
         UInt64(c.code_frac >> 12) << 44
     _push_word!(emu.out, w0)
     _push_word!(emu.out, w1)
     _push_word!(emu.out, w2)
-    for t = 1:MAX_TAPS
-        i = UInt64(reinterpret(UInt32, Int32(c.acc[2t-1])))
-        q = UInt64(reinterpret(UInt32, Int32(c.acc[2t])))
+    for t = 1:MAX_CORRELATORS
+        i = UInt64(reinterpret(UInt32, Int32(c.accumulators[2t-1])))
+        q = UInt64(reinterpret(UInt32, Int32(c.accumulators[2t])))
         _push_word!(emu.out, i | q << 32)
     end
 end
