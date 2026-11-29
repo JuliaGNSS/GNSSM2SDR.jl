@@ -11,9 +11,9 @@ StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 Unitful = "1986cc42-f94f-5a68-af5c-568840ba703d"
 
 [compat]
-GNSSSignals = "4.1.1"
-HardwareLoopCore = "2.0.1"
-HardwareLoopProtocol = "3"
+GNSSSignals = "5"
+HardwareLoopCore = "3"
+HardwareLoopProtocol = "4"
 StaticArrays = "1"
 Unitful = "1"
 julia = "1.12"

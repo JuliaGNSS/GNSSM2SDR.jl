@@ -17,7 +17,7 @@ gnss_loop --csr=CSR_CSV [options]
 | `--fs=HZ` | sample rate | `4e6` |
 | `--channels=N` | hardware channels to drive | all the gateware has |
 | `--antenna=K` | RF input of the band (1 = RX1, 2 = RX2). The noise reference correlates on it; satellites use the input the receiver arms them on | `1` |
-| `--epoch=SAMPLES` | fold epoch | `fs / 1000` |
+| `--nco-update-interval=SAMPLES` | how often the loops commit NCO commands | `fs / 1000` |
 | `--strobe=SAMPLES` | epoch-strobe period | `fs / 4000` |
 | `--flush-us=US` | pad a partly filled DMA buffer after this long | `100` |
 | `--arm-lead=SAMPLES` | how far ahead of the sample counter an arm starts | `fs / 500` |
@@ -25,7 +25,7 @@ gnss_loop --csr=CSR_CSV [options]
 | `--csr-device=PATH` | litepcie CSR device | `/dev/m2sdr0` |
 | `--dma-device=PATH` | DMA1 record device | `/dev/m2sdr1` |
 | `--dma-buffer-size=B` | DMA1 buffer size of the kernel module | `512` |
-| `--signals=LIST` | `GPSL1CA`, `GPSL1CA,GalileoE1B` or `GPSL1CA,GalileoE1B_BOC11` | `GPSL1CA` |
+| `--signals=LIST` | `GPSL1CA`, `GPSL1CA,GalileoE1B` (BOC(1,1)) or `GPSL1CA,GalileoE1B_CBOC` (needs `--fs` ≥ 12.276 MHz) | `GPSL1CA` |
 | `--core=K` | pin the loop thread to CPU core K | |
 | `--fifo=PRIO` | run under `SCHED_FIFO` at PRIO (needs `CAP_SYS_NICE`) | |
 | `--seconds=S` | stop after S seconds | run until shut down |
@@ -55,15 +55,15 @@ block. Each value is printed on the line after its label. The counters include:
 |---|---|
 | `sample_count` | the gateware's sample counter |
 | `sample_overflows`, `record_drops` | samples and records the gateware lost |
-| `epochs_folded`, `records_seen`, `strobes_seen` | progress |
+| `nco_updates_closed`, `records_seen`, `strobes_seen` | progress |
 | `stale_records` | dumps the driver dropped because their assignment id is not the channel's current one |
-| `stale_dumps` | dumps the loop core dropped because they belong to no armed channel or predate its start |
-| `words_written`, `words_late` | NCO words written, and words applied more than an epoch after they were due |
+| `core_stale_records` | records the loop core dropped because they belong to no armed channel or predate its start |
+| `words_written`, `nco_commands_late` | NCO words written, and NCO commands that took effect after the sample they were due at |
 | `arms`, `arm_retries`, `arm_failures`, `code_loads` | channel starts and code-memory loads |
 | `lost_record_gaps` | gaps in a channel's dumps from lost records |
 | `dropped_records` | records the loop core had no room to queue |
 | `events_published`, `commands_handled` | traffic on the shared-memory segment |
-| `max_pass_us`, `max_record_age_us` | the longest service pass and the oldest record folded since the last report |
+| `max_pass_us`, `max_record_age_us` | the longest service pass and the oldest record integrated since the last report |
 | `record_age_below_us` / `record_age_count` | a histogram of record ages |
 | `allocated_bytes`, `gc_pauses` | should both stay 0 |
 
@@ -79,10 +79,18 @@ block. Each value is printed on the line after its label. The counters include:
   driver confirms the start from the gateware's pending and missed bitmaps. If
   the start sample passed before the arm landed, it reschedules the start, up
   to three times.
-- **Writing a word.** A carrier and code NCO word takes three CSR writes and
-  applies from the channel's next sample. An unchanged word is not written.
+- **Writing an NCO command.** The core's carrier and code Dopplers become a
+  carrier and a code NCO word: three CSR writes, applied from the channel's
+  next sample. An unchanged word is not written.
 - **Reading records.** The driver reads dumps, epoch strobes and padding off
   DMA1. It drops a dump whose assignment id is not the channel's current one.
+- **Scaling the dumps.** HardwareLoopCore takes correlator outputs on the
+  software correlator's scale: the sums a unit carrier and a replica of the
+  signal's code amplitude would give. The gateware's sums carry its carrier
+  table's gain (≈ 127.16 for the rounded ±127 table) and its replica's RMS. The
+  replica is GNSSSignals' own table, whose RMS is the signal's code amplitude,
+  so the driver divides every dump by the carrier table's gain, and the
+  receiver declares no amplitudes.
 
 Nothing on the per-record or per-word path allocates.
 

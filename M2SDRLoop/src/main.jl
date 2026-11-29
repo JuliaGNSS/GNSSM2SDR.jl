@@ -13,7 +13,8 @@ usage: gnss_loop --csr=CSR_CSV [options]
   --channels=N          hardware channels to drive (default: all the gateware has)
   --antenna=K           RF input of the band (1 = RX1, 2 = RX2; default 1); the noise
                         reference correlates on it, satellites on what the receiver arms
-  --epoch=SAMPLES       fold epoch (default: fs / 1000)
+  --nco-update-interval=SAMPLES
+                        how often the loops commit NCO commands (default: fs / 1000)
   --strobe=SAMPLES      epoch-strobe period (default: fs / 4000)
   --flush-us=US         pad a part-filled DMA buffer after this long (default 100)
   --arm-lead=SAMPLES    how far ahead of now an arm starts (default fs / 500)
@@ -21,9 +22,9 @@ usage: gnss_loop --csr=CSR_CSV [options]
   --csr-device=PATH     litepcie CSR device (default /dev/m2sdr0)
   --dma-device=PATH     DMA1 record device (default /dev/m2sdr1)
   --dma-buffer-size=B   DMA1 buffer size the kernel module uses (default 512)
-  --signals=LIST        GPSL1CA (default), GPSL1CA,GalileoE1B or GPSL1CA,GalileoE1B_BOC11
-                        (Galileo E1B as CBOC needs fs >= 12.276 MHz in the receiver;
-                        below that GNSSSignals models it as BOC(1,1))
+  --signals=LIST        GPSL1CA (default), GPSL1CA,GalileoE1B (E1B's BOC(1,1) component,
+                        GNSSSignals' GalileoE1B()) or GPSL1CA,GalileoE1B_CBOC (the full
+                        CBOC, GalileoE1B(CBOC), which needs fs >= 12.276 MHz)
   --core=K              pin the loop to CPU core K
   --fifo=PRIO           run under SCHED_FIFO at PRIO (needs CAP_SYS_NICE)
   --seconds=S           stop after S seconds (default: run until shut down)
@@ -81,17 +82,17 @@ function report_status(core::LoopCore, driver::TDMDriver, gc_before)
     report("sample_count", sample_count(driver, 1))
     report("sample_overflows", reg_read(driver.io, r.sample_overflows))
     report("record_drops", reg_read(driver.io, r.record_drops))
-    report("epochs_folded", core.epochs_folded)
+    report("nco_updates_closed", core.nco_updates_closed)
     report("records_seen", driver.records_seen)
     report("strobes_seen", driver.strobes_seen)
     report("stale_records", driver.stale_records)
     report("words_written", driver.words_written)
-    report("words_late", core.words_late)
+    report("nco_commands_late", core.nco_commands_late)
     report("arms", driver.arms)
     report("arm_retries", driver.arm_retries)
     report("arm_failures", driver.arm_failures)
     report("code_loads", driver.code_loads)
-    report("stale_dumps", core.stale_dumps)
+    report("core_stale_records", core.stale_records)
     report("lost_record_gaps", core.lost_record_gaps)
     report("dropped_records", core.dropped_records)
     report("events_published", core.events_published)
@@ -144,32 +145,40 @@ function serve(
     driver::TDMDriver,
     signals::Tuple,
     segment_path::String,
-    epoch::Int,
+    nco_update_interval::Int,
     seconds::Float64,
     report_every::Float64,
     wait_ms::Int,
 )
     caps = driver_capabilities(driver)
-    # Room for a few seconds of events while the receiver is busy (an acquisition).
+    # Room for a few seconds of events while the receiver is busy (an
+    # acquisition). The signal table tells the receiver each signal's pull-in
+    # range, to size its acquisition's Doppler bins by.
     segment = create_segment(
         segment_path,
         SegmentConfig(;
             channel_count = caps.num_channels,
             bands = caps.bands,
+            signals = signal_table_entries(signals),
             event_capacity = 16384,
         ),
     )
-    core = LoopCore(driver, signals, segment; config = LoopConfig(; epoch_length = epoch))
+    core = LoopCore(
+        driver,
+        signals,
+        segment;
+        config = LoopConfig(; nco_update_interval_samples = nco_update_interval),
+    )
     report("segment", segment_path)
     report("channels", caps.num_channels)
-    report("epoch_length", epoch)
+    report("nco_update_interval_samples", nco_update_interval)
     run_loop!(core, driver, seconds, report_every, wait_ms)
     nothing
 end
 
 # The lowest sampling rate GNSSSignals generates `signal`'s sub-chip table at.
 cboc_min_fs(signal::AbstractGNSSSignal) =
-    ustrip(Hz, uconvert(Hz, get_code_frequency(signal))) * signal.lut.subchip_factor
+    ustrip(Hz, uconvert(Hz, get_chip_rate(signal))) * signal.lut.subchip_factor
 
 """
     loop_main(args) -> Cint
@@ -183,7 +192,7 @@ function loop_main(args::Vector{String})::Cint
         return Cint(2)
     end
     fs = option_float(opts, "fs", 4e6)
-    epoch = option_int(opts, "epoch", round(Int, fs / 1000))
+    nco_update_interval = option_int(opts, "nco-update-interval", round(Int, fs / 1000))
     strobe = option_int(opts, "strobe", max(1, round(Int, fs / 4000)))
     flush_us = option_float(opts, "flush-us", 100.0)
     arm_lead = option_int(opts, "arm-lead", round(Int, fs / 500))
@@ -196,17 +205,17 @@ function loop_main(args::Vector{String})::Cint
     report_every = option_float(opts, "report", 10.0)
     wait_ms = option_int(opts, "wait-ms", 1)
     signal_choice = option(opts, "signals", "GPSL1CA")
-    if !(signal_choice in ("GPSL1CA", "GPSL1CA,GalileoE1B", "GPSL1CA,GalileoE1B_BOC11"))
+    if !(signal_choice in ("GPSL1CA", "GPSL1CA,GalileoE1B", "GPSL1CA,GalileoE1B_CBOC"))
         Core.println(Core.stderr, USAGE)
         return Cint(2)
     end
     # The receiver samples at the same rate and GNSSSignals generates E1B's
-    # CBOC only from code frequency × sub-chips up: below that no receiver
-    # arms it, and it has to track GalileoE1B_BOC11.
-    if signal_choice == "GPSL1CA,GalileoE1B" && fs < cboc_min_fs(GalileoE1B())
+    # CBOC only from chip rate × sub-chips up: below that no receiver arms it,
+    # and it has to track the BOC(1,1) replica.
+    if signal_choice == "GPSL1CA,GalileoE1B_CBOC" && fs < cboc_min_fs(GalileoE1B(CBOC))
         Core.println(
             Core.stderr,
-            "--signals=GPSL1CA,GalileoE1B needs --fs >= $(cboc_min_fs(GalileoE1B())); use GPSL1CA,GalileoE1B_BOC11",
+            "--signals=GPSL1CA,GalileoE1B_CBOC needs --fs >= $(cboc_min_fs(GalileoE1B(CBOC))); use GPSL1CA,GalileoE1B",
         )
         return Cint(2)
     end
@@ -225,7 +234,23 @@ function loop_main(args::Vector{String})::Cint
     channels = haskey(opts, "channels") ? parse(Int, opts["channels"]) : 0
     # The signal tuples a build knows, fixed at compile time; the command line
     # picks one, and each is its own code path so the core's type is concrete.
-    if signal_choice == "GPSL1CA,GalileoE1B"
+    if signal_choice == "GPSL1CA,GalileoE1B_CBOC"
+        run_with(
+            io,
+            (GPSL1CA(), GalileoE1B(CBOC)),
+            fs,
+            channels,
+            antenna,
+            arm_lead,
+            strobe,
+            flush_us,
+            nco_update_interval,
+            segment_path,
+            seconds,
+            report_every,
+            wait_ms,
+        )
+    elseif signal_choice == "GPSL1CA,GalileoE1B"
         run_with(
             io,
             (GPSL1CA(), GalileoE1B()),
@@ -235,23 +260,7 @@ function loop_main(args::Vector{String})::Cint
             arm_lead,
             strobe,
             flush_us,
-            epoch,
-            segment_path,
-            seconds,
-            report_every,
-            wait_ms,
-        )
-    elseif signal_choice == "GPSL1CA,GalileoE1B_BOC11"
-        run_with(
-            io,
-            (GPSL1CA(), GalileoE1B_BOC11()),
-            fs,
-            channels,
-            antenna,
-            arm_lead,
-            strobe,
-            flush_us,
-            epoch,
+            nco_update_interval,
             segment_path,
             seconds,
             report_every,
@@ -267,7 +276,7 @@ function loop_main(args::Vector{String})::Cint
             arm_lead,
             strobe,
             flush_us,
-            epoch,
+            nco_update_interval,
             segment_path,
             seconds,
             report_every,
@@ -287,7 +296,7 @@ function run_with(
     arm_lead::Int,
     strobe::Int,
     flush_us::Float64,
-    epoch::Int,
+    nco_update_interval::Int,
     segment_path::String,
     seconds::Float64,
     report_every::Float64,
@@ -308,7 +317,15 @@ function run_with(
     report("strobe_period", strobe)
     report("sample_count_at_start", sample_count(driver, 1))
     try
-        serve(driver, signals, segment_path, epoch, seconds, report_every, wait_ms)
+        serve(
+            driver,
+            signals,
+            segment_path,
+            nco_update_interval,
+            seconds,
+            report_every,
+            wait_ms,
+        )
     finally
         stop_device!(driver)
         close(io.csr)

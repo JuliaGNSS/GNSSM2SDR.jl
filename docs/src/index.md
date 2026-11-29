@@ -33,8 +33,8 @@ Three processes share the work:
 `gnss_loop` and the receiver talk through a
 [HardwareLoopProtocol](https://github.com/JuliaGNSS/HardwareLoopProtocol.jl)
 segment under `/dev/shm`. The receiver sends handovers from acquisition and
-releases. The loop sends one state per channel and epoch: Doppler, code phase,
-C/N₀ and prompt. The loop arithmetic comes from
+releases. The loop sends one state per channel and NCO update: Doppler, code
+phase, C/N₀ and prompt. The loop arithmetic comes from
 [HardwareLoopCore](https://github.com/JuliaGNSS/HardwareLoopCore.jl), the same
 code that GNSSReceiver.jl uses for its software loops.
 
@@ -69,8 +69,7 @@ raw = start_raw_stream(; csr, chunk = 4000, antenna = 2)
 loop = HardwareLoop("/dev/shm/gnss-loop-m2sdr0";
                     spawn = gnss_loop_command(; csr, antenna = 2))
 data = receive(loop, raw.channel, GPSL1CA(), 4e6u"Hz";
-               device_sample_origin = () -> device_sample_origin(raw),
-               replica_amplitude = 127)     # the correlator's carrier table, ±127
+               device_sample_origin = () -> device_sample_origin(raw))
 
 for d in data
     # d.pvt, d.sat_data, … as with GNSSReceiver's software receiver
@@ -83,15 +82,17 @@ See [Running the receiver](receiver.md) for details.
 
 The trimmed `gnss_loop` knows its signals at compile time. It currently serves
 GPS L1 C/A (`--signals=GPSL1CA`, the default) and GPS L1 C/A together with
-Galileo E1B, either as CBOC (`--signals=GPSL1CA,GalileoE1B`) or as its BOC(1,1)
-approximation (`--signals=GPSL1CA,GalileoE1B_BOC11`). The loop must serve the
-signal the receiver tracks, and GNSSSignals generates E1B's CBOC only at
+Galileo E1B, either as its BOC(1,1) component (`--signals=GPSL1CA,GalileoE1B`,
+GNSSSignals' `GalileoE1B()`) or as the full CBOC
+(`--signals=GPSL1CA,GalileoE1B_CBOC`, `GalileoE1B(CBOC)`). The loop must serve
+the replica the receiver tracks, and GNSSSignals generates E1B's CBOC only at
 sampling rates of at least 12.276 MHz: at the default 4 MS/s the receiver
-tracks `GalileoE1B_BOC11()`.
+tracks `GalileoE1B()`.
 
 The driver programs each channel's replica from GNSSSignals' Int8 code table,
-the one Tracking.jl correlates with: ±1 for GPS L1 C/A, and 12 sub-chips of
-±25/±13 for Galileo E1B's CBOC. Replicating anything but GPS-style BPSK needs
-gnss-m2sdr's interface revision 2 (`gnss_id` `0x7D4C0002`); the driver rejects
-what the gateware cannot replicate, such as TMBOC.
+the one Tracking.jl correlates with: ±1 for GPS L1 C/A, two ±1 sub-chips for
+Galileo E1B's BOC(1,1), and 12 sub-chips of ±25/±13 for its CBOC. Replicating
+anything but GPS-style BPSK needs gnss-m2sdr's interface revision 2 (`gnss_id`
+`0x7D4C0002`); the driver rejects what the gateware cannot replicate, such as
+TMBOC.
 
