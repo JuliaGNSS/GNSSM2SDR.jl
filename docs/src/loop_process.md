@@ -91,6 +91,10 @@ block. Each value is printed on the line after its label. The counters include:
   replica is GNSSSignals' own table, whose RMS is the signal's code amplitude,
   so the driver divides every dump by the carrier table's gain, and the
   receiver declares no amplitudes.
+- **Correlator span.** Every tap reads the 32-sample replica history, so the
+  driver reports a correlator span of 31 samples. HardwareLoopCore places a
+  noise reference's correlators within it: TrackingLoops' 1.5 chips where they
+  fit, ±15 samples above that (1.25 chips at 12.276 MHz, for E1B's CBOC).
 
 Nothing on the per-record or per-word path allocates.
 

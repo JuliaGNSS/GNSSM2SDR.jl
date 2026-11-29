@@ -871,6 +871,43 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         close(seg)
     end
 
+    @testset "noise reference at E1B CBOC's sampling rate" begin
+        # The replica history holds 32 samples, so the core spaces the noise
+        # correlators ±15 samples apart, 1.23 chips at 12.5 MHz, where
+        # TrackingLoops' 1.5 chips (±18 samples) would not fit.
+        fs = 12.5e6
+        emu = TDMEmulator(; n_channels = 4)
+        signals = (GPSL1CA(), GalileoE1B(CBOC))
+        d = TDMDriver(emu, emulator_regs(), signals; fs)
+        @test driver_capabilities(d).max_correlator_span_samples == M2SDRLoop.HISTORY - 1
+        start_device!(d)
+        seg = create_segment(
+            nothing,
+            SegmentConfig(; channel_count = 4, bands = driver_capabilities(d).bands),
+        )
+        core = LoopCore(d, signals, seg)
+        try_publish!(
+            command_ring(seg),
+            CommandTag(HLP.COMMAND_ARM, 1, 1),
+            ArmCommand(;
+                signal = :GPSL1CA,
+                prn = 30,
+                signal_index = 0,
+                carrier_doppler_hz = 3000.0,
+                code_doppler_hz = 0.0,
+                code_phase_chips = 0.0,
+                application_sample_index = 0,
+                correlator_sample_offsets = (-2, 0, 2),
+                num_correlators = 3,
+            ),
+        )
+        service_pass!(core; wait_ms = 0)
+        c = d.channels[1]
+        @test c.state in (M2SDRLoop.CH_PENDING, M2SDRLoop.CH_RUNNING)
+        @test c.num_taps == 3
+        @test sort(collect(c.offsets[1:3])) == [0, 15, 30]
+    end
+
     @testset "closed loop: Galileo E1B, its C/N₀ against a GPS noise reference" begin
         rng = MersenneTwister(6)
         emu = TDMEmulator(; n_channels = 4)
