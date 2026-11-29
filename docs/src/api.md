@@ -46,6 +46,8 @@ DMAWriterStream
 ```@docs
 M2SDRLoop.subchip_replica
 M2SDRLoop.SubchipReplica
+M2SDRLoop.OUTPUT_SCALE
+M2SDRLoop.CARRIER_GAIN
 ```
 
 ### Record format

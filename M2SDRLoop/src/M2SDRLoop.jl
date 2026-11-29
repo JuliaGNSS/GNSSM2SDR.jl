@@ -21,7 +21,7 @@ using HardwareLoopProtocol
 using HardwareLoopCore
 import HardwareLoopCore:
     read_records!,
-    write_word!,
+    write_nco_command!,
     arm!,
     release!,
     assignment_start,

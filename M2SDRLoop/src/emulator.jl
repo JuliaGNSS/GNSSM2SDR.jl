@@ -129,14 +129,12 @@ function TDMEmulator(;
         UInt32(n_channels) | UInt32(max(n_channels + 1, WRITEBACK_STAGE)) << 8 |
         UInt32(MAX_TAPS) << 16 | UInt32(HISTORY) << 20 |
         UInt32(trailing_zeros(code_words)) << 26
-    cos_t = ntuple(k -> round(Int, CARRIER_AMPLITUDE * cos(2π * (k - 1) / 64)), Val(64))
-    sin_t = ntuple(k -> round(Int, CARRIER_AMPLITUDE * sin(2π * (k - 1) / 64)), Val(64))
     TDMEmulator(
         regs,
         [EmuChannel() for _ = 1:n_channels],
         zeros(UInt32, code_words),
-        cos_t,
-        sin_t,
+        CARRIER_COS,
+        CARRIER_SIN,
         UInt8[],
         0,
         0,

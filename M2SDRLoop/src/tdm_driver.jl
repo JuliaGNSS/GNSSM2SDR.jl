@@ -1,8 +1,9 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # The TDM correlator as a `HardwareLoopCore.AbstractLoopDriver`.
 #
-#   read_records!   DMA1 blocks -> DeviceRecords (and arm confirmations)
-#   write_word!     three CSR writes: carrier word, code word, WORD command
+#   read_records!   DMA1 blocks -> DeviceRecords on the software correlator's
+#                   scale (and arm confirmations)
+#   write_nco_command!  three CSR writes: carrier word, code word, WORD command
 #   arm!            code into the code memory (cached by PRN), the staged
 #                   assignment with the signal's sub-chip replica, the ARM
 #                   command with a start sample ahead of now
@@ -93,9 +94,13 @@ scheduled (default 2 ms); `strobe_period` the epoch-strobe period (default
 record waits before the loop sees it.
 
 Each signal is replicated as GNSSSignals' Int8 code table has it
-([`subchip_replica`](@ref)): ±1 for GPS L1 C/A, ±25/±13 for Galileo E1B's
-CBOC. An arm of a signal the gateware cannot replicate (TMBOC, or anything but
-BPSK on a revision-1 gateware) is rejected as unsupported.
+([`subchip_replica`](@ref)): ±1 for GPS L1 C/A and Galileo E1B's BOC(1,1),
+±25/±13 for its CBOC. An arm of a signal the gateware cannot replicate (TMBOC,
+or anything but BPSK on a revision-1 gateware) is rejected as unsupported.
+
+The records it hands the core are on the software correlator's scale, as
+HardwareLoopCore asks of a driver: the gateware's sums divided by the carrier
+table's gain ([`OUTPUT_SCALE`](@ref)), so the receiver declares no amplitudes.
 """
 mutable struct TDMDriver{S<:Tuple,IO<:TDMIO} <: AbstractLoopDriver
     const io::IO
@@ -354,8 +359,8 @@ function _push_dump!(d::TDMDriver, records::Vector{DeviceRecord}, rec::TDMRecord
     # The record carries the earliest tap's phase; the prompt is `lead` samples behind.
     earliest = rec.code_chip + rec.code_frac20 / 1048576.0
     prompt = mod(earliest - c.lead * (c.code_word / 4294967296.0), Float64(c.code_length))
-    taps = ntuple(Val(MAX_RECORD_TAPS)) do i
-        i <= MAX_TAPS ? rec.taps[i] : complex(0.0, 0.0)
+    outputs = ntuple(Val(MAX_RECORD_CORRELATOR_OUTPUTS)) do i
+        i <= MAX_TAPS ? rec.taps[i] * OUTPUT_SCALE : complex(0.0, 0.0)
     end
     push!(
         records,
@@ -364,9 +369,9 @@ function _push_dump!(d::TDMDriver, records::Vector{DeviceRecord}, rec::TDMRecord
             c.prn,
             rec.sample_index,
             rec.integrated,
-            taps,
+            outputs,
             rec.num_taps;
-            code_phase = prompt,
+            code_phase_chips = prompt,
         ),
     )
     1
@@ -374,11 +379,17 @@ end
 
 # ── Words ────────────────────────────────────────────────────────────────────
 
-function write_word!(d::TDMDriver, channel::Integer, carrier_hz::Float64, code_hz::Float64)
+function write_nco_command!(
+    d::TDMDriver,
+    channel::Integer,
+    carrier_doppler_hz::Float64,
+    code_doppler_hz::Float64,
+)
     c = d.channels[channel]
     (c.state == CH_RUNNING || c.state == CH_PENDING) || return false
-    cw = carrier_word(carrier_hz, d.fs)
-    kw = code_word(c.nominal_code_hz + code_hz, d.fs)
+    # The band's intermediate frequency is 0: the AD9361 hands over baseband.
+    cw = carrier_word(carrier_doppler_hz, d.fs)
+    kw = code_word(c.nominal_code_hz + code_doppler_hz, d.fs)
     0 < kw < Int64(4294967296) || return false
     if cw == c.carrier_word && kw == c.code_word
         d.words_skipped += 1
@@ -409,9 +420,9 @@ function arm!(d::TDMDriver, channel::Integer, spec::ArmSpec)
     # (GNSSM2SDR.jl#16): refuse what this gateware cannot replicate.
     (replica.supported && (d.subchips || is_bpsk(replica))) ||
         return arm_rejected(HardwareLoopProtocol.REJECT_UNSUPPORTED_SIGNAL)
-    (spec.band == 1 && 1 <= spec.num_taps <= MAX_TAPS && 1 <= spec.rf_input <= 2) ||
+    (spec.band == 1 && 1 <= spec.num_correlators <= MAX_TAPS && 1 <= spec.rf_input <= 2) ||
         return arm_rejected(HardwareLoopProtocol.REJECT_BAD_CONFIG)
-    layout = tap_layout(spec.tap_sample_shifts, spec.num_taps)
+    layout = tap_layout(spec.correlator_sample_offsets, spec.num_correlators)
     isnothing(layout) && return arm_rejected(HardwareLoopProtocol.REJECT_BAD_CONFIG)
     lead, offsets, warmup = layout
     signal = spec.signal
@@ -423,18 +434,18 @@ function arm!(d::TDMDriver, channel::Integer, spec::ArmSpec)
     c.prn = spec.prn
     c.code_base = base
     c.code_length = get_code_length(signal)
-    c.nominal_code_hz = ustrip(Hz, uconvert(Hz, get_code_frequency(signal)))
+    c.nominal_code_hz = ustrip(Hz, uconvert(Hz, get_chip_rate(signal)))
     c.lead = lead
     c.warmup = warmup
     c.offsets = offsets
-    c.num_taps = spec.num_taps
+    c.num_taps = spec.num_correlators
     c.subcarrier = replica.subcarrier
     c.amplitude = replica.amplitude
     c.antenna = spec.rf_input - 1
     c.carrier_hz = spec.carrier_doppler_hz
     c.code_doppler_hz = spec.code_doppler_hz
     c.code_phase = spec.code_phase_chips
-    c.valid_at = spec.valid_at_sample
+    c.valid_at = spec.application_sample_index
     c.attempt = 0
     d.arms += 1
     _schedule_arm!(d, channel)

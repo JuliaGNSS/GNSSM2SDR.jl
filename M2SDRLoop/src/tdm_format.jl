@@ -105,6 +105,28 @@ function _lead(shifts::Tuple, num_taps::Integer)
     lead
 end
 
+# The carrier table: a ±127 cosine and sine over 2^CARRIER_LUT_BITS phases.
+const CARRIER_COS = ntuple(
+    k -> round(Int, CARRIER_AMPLITUDE * cos(2π * (k - 1) / (1 << CARRIER_LUT_BITS))),
+    Val(1 << CARRIER_LUT_BITS),
+)
+const CARRIER_SIN = ntuple(
+    k -> round(Int, CARRIER_AMPLITUDE * sin(2π * (k - 1) / (1 << CARRIER_LUT_BITS))),
+    Val(1 << CARRIER_LUT_BITS),
+)
+
+"""
+The carrier table's gain on a tone: what a unit carrier at any phase comes out of
+the wipe-off as, the table's fundamental (≈ 127.16 for the rounded ±127 table).
+"""
+const CARRIER_GAIN =
+    sum(
+        k ->
+            CARRIER_COS[k] * cos(2π * (k - 1) / (1 << CARRIER_LUT_BITS)) +
+            CARRIER_SIN[k] * sin(2π * (k - 1) / (1 << CARRIER_LUT_BITS)),
+        1:(1<<CARRIER_LUT_BITS),
+    ) / (1 << CARRIER_LUT_BITS)
+
 # Signed and unsigned fixed-point words.
 carrier_word(freq_hz::Float64, fs::Float64) =
     UInt32(mod(round(Int64, freq_hz / fs * 4294967296.0), Int64(4294967296)))
@@ -250,6 +272,15 @@ function subchip_replica(signal::AbstractGNSSSignal)
         UInt32(hi) | UInt32(lo) << 8,
     )
 end
+
+"""
+What the driver multiplies a dump's sums by to put them on the software
+correlator's scale, HardwareLoopCore's contract: the sums a unit carrier and
+the signal's code replica would give. The gateware's carry the carrier table's
+gain on top; the replica is GNSSSignals' own code table ([`subchip_replica`](@ref)),
+so nothing else is left to divide out, for every signal it replicates.
+"""
+const OUTPUT_SCALE = 1 / CARRIER_GAIN
 
 """
 Chip `j` (from 0) of `prn`'s code is negative: the sign of its first sub-chip in GNSSSignals' table.

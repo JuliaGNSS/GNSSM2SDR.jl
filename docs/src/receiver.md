@@ -81,7 +81,7 @@ command. Its keywords map to the [command-line options](loop_process.md) of
 - `fifo`: the `SCHED_FIFO` priority (default 50; `nothing` for the default
   scheduler);
 - `core`: a CPU core to pin the loop thread to;
-- `signals`: `"GPSL1CA"`, `"GPSL1CA,GalileoE1B"` or `"GPSL1CA,GalileoE1B_BOC11"`
+- `signals`: `"GPSL1CA"`, `"GPSL1CA,GalileoE1B"` or `"GPSL1CA,GalileoE1B_CBOC"`
   (the one the receiver tracks; see [Signals](index.md#Signals));
 - `report` and `log`: how often the loop prints its status and where to.
 
@@ -92,17 +92,18 @@ and attach to its segment without `spawn`.
 
 ```julia
 data = receive(loop, raw.channel, GPSL1CA(), 4e6u"Hz";
-               device_sample_origin = () -> device_sample_origin(raw),
-               replica_amplitude = 127)     # the correlator's carrier table, ±127
+               device_sample_origin = () -> device_sample_origin(raw))
 for d in data
     # d.pvt, d.sat_data, d.runtime
 end
 ```
 
 GNSSReceiver runs acquisition on the raw chunks and hands each satellite it
-finds to the loop process. It reads the per-epoch loop states back for lock
+finds to the loop process. It reads the loop states back for lock
 detection, bit and frame decoding and PVT. See GNSSReceiver.jl's documentation
-for the keywords of `receive`.
+for the keywords of `receive`. The receiver declares no replica amplitudes: the
+loop process hands every correlator output over on the software correlator's
+scale (see [What the driver does](loop_process.md#What-the-driver-does)).
 
 ### Shutting down
 
