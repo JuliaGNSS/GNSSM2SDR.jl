@@ -302,8 +302,16 @@ end
 
 # ── Capabilities ─────────────────────────────────────────────────────────────
 
-driver_capabilities(d::TDMDriver) =
-    DriverCapabilities(length(d.channels), MAX_CORRELATORS, 1, d.bands)
+# Every correlator reads the replica history, so the earliest and the latest replica
+# sit at most HISTORY - 1 samples apart. The core places a band's noise
+# reference correlators within that span.
+driver_capabilities(d::TDMDriver) = DriverCapabilities(
+    length(d.channels),
+    MAX_CORRELATORS,
+    1,
+    d.bands;
+    max_correlator_span_samples = HISTORY - 1,
+)
 
 wait_records(d::TDMDriver, timeout_ms::Integer) = (dma_wait(d.io, timeout_ms); nothing)
 
