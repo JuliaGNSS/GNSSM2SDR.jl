@@ -29,7 +29,7 @@ mutable struct EmuChannel
     offsets::NTuple{MAX_TAPS,Int}
     num_taps::Int
     warmup::Int
-    antenna::Int
+    rf_input::Int    # 1 = RX1, 2 = RX2
     assign_id::UInt16
     subcarrier::UInt32
     amplitude::UInt32
@@ -65,7 +65,7 @@ EmuChannel() = EmuChannel(
     ntuple(_ -> 0, Val(MAX_TAPS)),
     3,
     0,
-    0,
+    1,
     0x0000,
     SUBCARRIER_BPSK,
     AMPLITUDE_UNIT,
@@ -90,11 +90,12 @@ EmuChannel() = EmuChannel(
 )
 
 """
-    TDMEmulator(; n_channels = 8, code_words = 4096, revision = 2)
+    TDMEmulator(; num_channels = 8, code_words = 4096, revision = 2)
 
 The TDM correlator in software (`revision = 1`: one that reports the
-interface revision without the sub-chip replica, to try the driver against). `feed!(emu, samples0, samples1)` correlates one
-block of complex samples per antenna (12-bit integers, as the AD9361 delivers)
+interface revision without the sub-chip replica, to try the driver against).
+`feed!(emu, rx1, rx2)` correlates one block of complex samples per RF input
+(12-bit integers, as the AD9361 delivers)
 and queues the records for the driver to read.
 """
 mutable struct TDMEmulator <: TDMIO
@@ -115,7 +116,7 @@ mutable struct TDMEmulator <: TDMIO
 end
 
 function TDMEmulator(;
-    n_channels::Integer = 8,
+    num_channels::Integer = 8,
     code_words::Integer = 4096,
     revision::Integer = 2,
 )
@@ -126,12 +127,12 @@ function TDMEmulator(;
     regs[31] = SUBCARRIER_BPSK
     regs[32] = AMPLITUDE_UNIT
     regs[2] =
-        UInt32(n_channels) | UInt32(max(n_channels + 1, WRITEBACK_STAGE)) << 8 |
+        UInt32(num_channels) | UInt32(max(num_channels + 1, WRITEBACK_STAGE)) << 8 |
         UInt32(MAX_TAPS) << 16 | UInt32(HISTORY) << 20 |
         UInt32(trailing_zeros(code_words)) << 26
     TDMEmulator(
         regs,
-        [EmuChannel() for _ = 1:n_channels],
+        [EmuChannel() for _ = 1:num_channels],
         zeros(UInt32, code_words),
         CARRIER_COS,
         CARRIER_SIN,
@@ -211,7 +212,7 @@ function _command!(emu::TDMEmulator, op::Int, ch::Int)
         c.num_taps = Int((taps >> 25) & 0x7)
         c.lead = Int(misc & 0x1F)
         c.warmup = Int((misc >> 5) & 0x1F)
-        c.antenna = Int((misc >> 10) & 0x1)
+        c.rf_input = Int((misc >> 10) & 0x1) + 1
         c.assign_id = UInt16(misc >> 16)
         c.subcarrier = reg(emu, _EMU.s_subcarrier)
         c.amplitude = reg(emu, _EMU.s_amplitude)
@@ -251,23 +252,23 @@ end
 # ── The engine ───────────────────────────────────────────────────────────────
 
 """
-    feed!(emu, antenna0, antenna1 = antenna0) -> emu
+    feed!(emu, rx1, rx2 = rx1) -> emu
 
-Correlate one block of samples (`Complex{<:Integer}`, 12-bit range) per antenna.
+Correlate one block of samples (`Complex{<:Integer}`, 12-bit range) per RF input.
 """
-function feed!(emu::TDMEmulator, a0::AbstractVector, a1::AbstractVector = a0)
+function feed!(emu::TDMEmulator, rx1::AbstractVector, rx2::AbstractVector = rx1)
     control = reg(emu, _EMU.control)
     (control & CONTROL_ENABLE) == 0 && return emu
     period = Int64(reg(emu, _EMU.strobe_period))
     records_on = (control & CONTROL_RECORDS) != 0 && emu.dma_open
-    @inbounds for k in eachindex(a0)
+    @inbounds for k in eachindex(rx1)
         n = emu.sample_index
-        s0 = a0[k]
-        s1 = a1[k]
+        s1 = rx1[k]
+        s2 = rx2[k]
         gap = emu.last_n >= 0 && n != emu.last_n + 1
         emu.last_n = n
         for (i, c) in enumerate(emu.channels)
-            rec = _step_channel!(emu, c, n, c.antenna == 0 ? s0 : s1, gap)
+            rec = _step_channel!(emu, c, n, c.rf_input == 1 ? s1 : s2, gap)
             rec && records_on && _emit_dump!(emu, i - 1, c, n)
             rec && _clear_after_dump!(c)
         end
@@ -386,7 +387,7 @@ end
 function _emit_dump!(emu::TDMEmulator, channel::Int, c::EmuChannel, n::Int64)
     w0 =
         UInt64(RECORD_MAGIC) | UInt64(RECORD_VERSION) << 16 | UInt64(KIND_DUMP) << 20 |
-        UInt64(channel) << 24 | UInt64(c.num_taps) << 32 | UInt64(c.antenna) << 35 |
+        UInt64(channel) << 24 | UInt64(c.num_taps) << 32 | UInt64(c.rf_input - 1) << 35 |
         UInt64((c.sat ? FLAG_SATURATED : 0x00) | (c.lost ? FLAG_SAMPLE_OVERFLOW : 0x00)) <<
         36 | UInt64(c.assign_id) << 48
     w1 = UInt64(n + 1) & 0xFFFFFFFFFFFF

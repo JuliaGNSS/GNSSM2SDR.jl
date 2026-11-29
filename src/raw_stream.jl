@@ -10,10 +10,10 @@
 #     samples at 4 MS/s) so a slow reader backs into the pipe, not the ring.
 #   * The gateware tags every word with its device sample index (the TDM
 #     correlator's RXTap, `CONTROL_TAG`). The reader decodes the tags, so it
-#     knows which device sample the first host sample is — the origin every
-#     acquisition handover is stated against — and it fills a lost DMA buffer
-#     with zeros, so host sample `k` is device sample `origin + k` for the
-#     whole run.
+#     knows which device sample the first host sample is — the sample index
+#     offset every acquisition handover is stated against — and it fills a
+#     lost DMA buffer with zeros, so host sample `k` is device sample
+#     `sample_index_offset + k` for the whole run.
 
 const TAG_BLOCK = 4096
 
@@ -21,34 +21,35 @@ const TAG_BLOCK = 4096
     RawStream
 
 A running raw sample stream, from [`start_raw_stream`](@ref). `channel` delivers
-the chunks of one antenna as `Complex{Int16}` (12-bit values, tags removed);
-`origin[]` is the device sample index of host sample 0 (`-1` until the first
-chunk has been delivered); `gap_samples[]` counts the samples lost upstream and
+the chunks of one RF input as `Complex{Int16}` (12-bit values, tags removed);
+`sample_index_offset[]` is the device sample index of host sample 0 (`-1` until
+the first chunk has been delivered); `gap_samples[]` counts the samples lost upstream and
 replaced by zeros, `resyncs[]` the times the tags had to be locked onto again. `close` stops the recorder and waits for the reader.
 """
 mutable struct RawStream{C<:SignalChannel{Complex{Int16},1}}
     const channel::C
     const recorder::Base.Process
     const reader::Task
-    const origin::Threads.Atomic{Int64}
+    const sample_index_offset::Threads.Atomic{Int64}
     const gap_samples::Threads.Atomic{Int64}
     const resyncs::Threads.Atomic{Int64}
 end
 
 """
-    device_sample_origin(stream; timeout = 10) -> Int64
+    sample_index_offset(stream; timeout = 10) -> Int64
 
 The device sample index of the stream's first host sample, waiting for the
-reader to establish it.
+reader to establish it: host sample `k` (from 0) is device sample
+`sample_index_offset(stream) + k`.
 """
-function device_sample_origin(stream::RawStream; timeout::Real = 10)
+function sample_index_offset(stream::RawStream; timeout::Real = 10)
     t0 = time()
-    while stream.origin[] < 0
+    while stream.sample_index_offset[] < 0
         time() - t0 > timeout &&
-            error("the raw stream has not established its device-sample origin")
+            error("the raw stream has not established its sample index offset")
         sleep(0.01)
     end
-    stream.origin[]
+    stream.sample_index_offset[]
 end
 
 """
@@ -69,13 +70,13 @@ function enable_tagging!(csr::LiteXCSR)
 end
 
 """
-    start_raw_stream(; csr, chunk, capacity_chunks = 4000, device_num = 0, antenna = 1,
+    start_raw_stream(; csr, chunk, capacity_chunks = 4000, device_num = 0, rf_input = 1,
                        pipe_bytes = 32 * 2^20, recorder = "m2sdr_record", host_buffers = 4096)
 
-Enable the gateware's sample tags through `csr` (a [`LiteXCSR`](@ref) or the
+Enable the gateware's sample tags through `csr` (a `LiteXCSR` or the
 path of the gateware's `csr.csv`), start `recorder` on `/dev/m2sdr<device_num>`
-and return a [`RawStream`](@ref) whose channel delivers `chunk`-sample frames of
-`antenna` (1 = RX1, 2 = RX2).
+and return a [`GNSSM2SDR.RawStream`](@ref) whose channel delivers `chunk`-sample
+frames of RF input `rf_input` (1 = RX1, 2 = RX2).
 
 `host_buffers` DMA buffers (8 KiB each; the default is about a second at
 4 MS/s 2T2R) queue inside the recorder between its DMA reader and its write to
@@ -91,20 +92,20 @@ function start_raw_stream(;
     chunk::Integer,
     capacity_chunks::Integer = 4000,
     device_num::Integer = 0,
-    antenna::Integer = 1,
+    rf_input::Integer = 1,
     pipe_bytes::Integer = 32 * 2^20,
     recorder::AbstractString = "m2sdr_record",
     host_buffers::Integer = 4096,
     command::Cmd = `$recorder -c $device_num -q --host-buffers $host_buffers - 0`,
 )
-    1 <= antenna <= 2 || throw(ArgumentError("antenna must be 1 (RX1) or 2 (RX2)"))
+    1 <= rf_input <= 2 || throw(ArgumentError("rf_input must be 1 (RX1) or 2 (RX2)"))
     chunk >= 1 || throw(ArgumentError("chunk must be at least 1 sample"))
     handle = csr isa LiteXCSR ? csr : LiteXCSR(csr; device = "/dev/m2sdr$device_num")
     enable_tagging!(handle)
     csr isa LiteXCSR || close(handle)
     proc, rfd = _spawn_into_pipe(command; pipe_bytes)
     channel = SignalChannel{Complex{Int16},1}(Int(chunk), Int(capacity_chunks))
-    origin = Threads.Atomic{Int64}(-1)
+    offset = Threads.Atomic{Int64}(-1)
     gaps = Threads.Atomic{Int64}(0)
     resyncs = Threads.Atomic{Int64}(0)
     reader = Threads.@spawn :interactive _read_raw!(
@@ -112,13 +113,13 @@ function start_raw_stream(;
         rfd,
         Int(chunk),
         Int(capacity_chunks),
-        Int(antenna),
-        origin,
+        Int(rf_input),
+        offset,
         gaps,
         resyncs,
     )
     Base.errormonitor(reader)
-    RawStream(channel, proc, reader, origin, gaps, resyncs)
+    RawStream(channel, proc, reader, offset, gaps, resyncs)
 end
 
 """
@@ -238,8 +239,8 @@ function _read_raw!(
     fd::Cint,
     chunk::Int,
     capacity_chunks::Int,
-    antenna::Int,
-    origin::Threads.Atomic{Int64},
+    rf_input::Int,
+    offset::Threads.Atomic{Int64},
     gaps::Threads.Atomic{Int64},
     resyncs::Threads.Atomic{Int64},
 )
@@ -249,7 +250,7 @@ function _read_raw!(
     block_words = 8192
     raw = Vector{UInt8}(undef, block_words * 8)
     dec = TagDecoder()
-    slot = 2 * (antenna - 1)
+    slot = 2 * (rf_input - 1)
     idx = 1
     fill_pos = 0
     next_index = Int64(-1)    # the device index the next output sample must be
@@ -282,9 +283,9 @@ function _read_raw!(
                 resyncing = false
                 if next_index < 0
                     next_index = i
-                    origin[] = i
+                    offset[] = i
                 end
-                # A hole: zeros keep host sample k at device sample origin + k.
+                # A hole: zeros keep host sample k at device sample offset + k.
                 if next_index < i && holes < 20
                     holes += 1
                     @warn "raw stream: $(i - next_index) samples lost upstream at device sample $next_index"

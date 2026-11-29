@@ -30,17 +30,17 @@ mutable struct TDMChannel
     assign_id::UInt16
     code_base::Int
     code_length::Int
-    nominal_code_hz::Float64
+    chip_rate_hz::Float64
     lead::Int
     warmup::Int
-    offsets::NTuple{MAX_TAPS,Int}
-    num_taps::Int
-    antenna::Int
+    history_offsets::NTuple{MAX_TAPS,Int}  # the replica-history entry each tap reads
+    num_correlators::Int
+    rf_input::Int    # 1 = RX1, 2 = RX2
     # The arm, kept for a re-schedule.
-    carrier_hz::Float64
+    carrier_doppler_hz::Float64
     code_doppler_hz::Float64
     code_phase::Float64
-    valid_at::Int64
+    application_sample_index::Int64
     start::Int64
     attempt::Int
     assignment_start::Int64
@@ -66,7 +66,7 @@ TDMChannel() = TDMChannel(
     0,
     ntuple(_ -> 0, Val(MAX_TAPS)),
     0,
-    0,
+    1,
     0.0,
     0.0,
     0.0,
@@ -82,18 +82,19 @@ TDMChannel() = TDMChannel(
 )
 
 """
-    TDMDriver(io, signals; fs, n_channels = 0, antenna = 1, arm_lead_samples,
-              strobe_period, flush_us = 100, dma_buffer_size = 512)
+    TDMDriver(io, signals; sampling_frequency, num_channels = 0, rf_input = 1,
+              arm_lead_samples, strobe_period_samples, flush_us = 100,
+              dma_buffer_size = 512)
 
 The TDM correlator behind the loop core's driver API. `io` reaches the gateware
 (`LitePCIeTDM` or `TDMEmulator`); `signals` is the tuple of signals the loop may
 be asked to arm (fixed, so a trimmed binary knows every code table it needs);
-`fs` is the sample rate; `n_channels = 0` drives every channel the gateware
-has. `antenna` is the RF input (1 = RX1, 2 = RX2) the band
-table declares and the noise reference uses; satellite arms pick theirs.
+`sampling_frequency` is in Hz; `num_channels = 0` drives every channel the
+gateware has. `rf_input` is the RF input (1 = RX1, 2 = RX2) the band table
+declares and the noise reference uses; satellite arms pick theirs.
 `arm_lead_samples` is how far ahead of the sample counter an arm's start is
-scheduled (default 2 ms); `strobe_period` the epoch-strobe period (default
-`fs / 4000`, 250 µs), which with the `flush_us` buffer flush bounds how long a
+scheduled (default 2 ms); `strobe_period_samples` the epoch-strobe period
+(default a 4000th of the sampling frequency, 250 µs), which with the `flush_us` buffer flush bounds how long a
 record waits before the loop sees it.
 
 Each signal is replicated as GNSSSignals' Int8 code table has it
@@ -115,11 +116,11 @@ mutable struct TDMDriver{S<:Tuple,IO<:TDMIO} <: AbstractLoopDriver
     const replicas::Vector{SubchipReplica}
     const output_scales::Vector{Float64}
     const subchips::Bool
-    const fs::Float64
+    const sampling_frequency::Float64
     const channels::Vector{TDMChannel}
     const bands::Vector{BandEntry}
     const arm_lead_samples::Int
-    const strobe_period::Int
+    const strobe_period_samples::Int
     const flush_cycles::Int
     const dma_buffer_size::Int
     # Code memory: fixed-size slots, keyed by (signal slot, PRN).
@@ -151,11 +152,11 @@ function TDMDriver(
     io::TDMIO,
     regs::TDMRegs,
     signals::Tuple{AbstractGNSSSignal,Vararg{AbstractGNSSSignal}};
-    fs::Real,
-    n_channels::Integer = 0,
-    antenna::Integer = 1,
-    arm_lead_samples::Integer = round(Int, fs / 500),
-    strobe_period::Integer = round(Int, fs / 4000),
+    sampling_frequency::Real,
+    num_channels::Integer = 0,
+    rf_input::Integer = 1,
+    arm_lead_samples::Integer = round(Int, sampling_frequency / 500),
+    strobe_period_samples::Integer = round(Int, sampling_frequency / 4000),
     flush_us::Real = 100,
     sys_clk_hz::Real = 125e6,
     dma_buffer_size::Integer = 512,
@@ -176,10 +177,10 @@ function TDMDriver(
         ),
     )
     caps = decode_capabilities(reg_read(io, regs.caps))
-    n = n_channels == 0 ? caps.num_channels : Int(n_channels)
+    n = num_channels == 0 ? caps.num_channels : Int(num_channels)
     1 <= n <= caps.num_channels ||
         throw(ArgumentError("the gateware has $(caps.num_channels) channels, not $n"))
-    1 <= antenna <= 2 || throw(ArgumentError("antenna must be 1 (RX1) or 2 (RX2)"))
+    1 <= rf_input <= 2 || throw(ArgumentError("rf_input must be 1 (RX1) or 2 (RX2)"))
     dma_buffer_size % RECORD_BYTES == 0 ||
         throw(ArgumentError("the DMA buffer size must be a whole number of records"))
     slot_words = maximum(map(s -> code_words_for(get_code_length(s)), signals))
@@ -200,11 +201,11 @@ function TDMDriver(
         SubchipReplica[replicas...],
         Float64[map(output_scale, signals, replicas)...],
         subchips,
-        Float64(fs),
+        Float64(sampling_frequency),
         [TDMChannel() for _ = 1:n],
-        [BandEntry(band_id, Float64(fs); rf_input = antenna)],
+        [BandEntry(band_id, Float64(sampling_frequency); rf_input = Int(rf_input))],
         Int(arm_lead_samples),
-        Int(strobe_period),
+        Int(strobe_period_samples),
         round(Int, flush_us * 1e-6 * sys_clk_hz),
         Int(dma_buffer_size),
         slot_words,
@@ -246,7 +247,7 @@ function start_device!(d::TDMDriver)
     # Keep the tag bit as the receiver set it: it describes the host's raw stream.
     tag = reg_read(d.io, r.control) & CONTROL_TAG
     reg_write(d.io, r.control, CONTROL_RESET | tag)
-    reg_write(d.io, r.strobe_period, d.strobe_period)
+    reg_write(d.io, r.strobe_period, d.strobe_period_samples)
     reg_write(d.io, r.flush_cycles, d.flush_cycles)
     reg_write(d.io, r.buffer_words, d.dma_buffer_size ÷ 8)
     dma_open!(d.io)
@@ -404,8 +405,8 @@ function write_nco_command!(
     c = d.channels[channel]
     (c.state == CH_RUNNING || c.state == CH_PENDING) || return false
     # The band's intermediate frequency is 0: the AD9361 hands over baseband.
-    cw = carrier_word(carrier_doppler_hz, d.fs)
-    kw = code_word(c.nominal_code_hz + code_doppler_hz, d.fs)
+    cw = carrier_word(carrier_doppler_hz, d.sampling_frequency)
+    kw = code_word(c.chip_rate_hz + code_doppler_hz, d.sampling_frequency)
     0 < kw < Int64(4294967296) || return false
     if cw == c.carrier_word && kw == c.code_word
         d.words_skipped += 1
@@ -450,19 +451,19 @@ function arm!(d::TDMDriver, channel::Integer, spec::ArmSpec)
     c.prn = spec.prn
     c.code_base = base
     c.code_length = get_code_length(signal)
-    c.nominal_code_hz = ustrip(Hz, uconvert(Hz, get_chip_rate(signal)))
+    c.chip_rate_hz = ustrip(Hz, uconvert(Hz, get_chip_rate(signal)))
     c.lead = lead
     c.warmup = warmup
-    c.offsets = offsets
-    c.num_taps = spec.num_correlators
+    c.history_offsets = offsets
+    c.num_correlators = spec.num_correlators
     c.subcarrier = replica.subcarrier
     c.amplitude = replica.amplitude
     c.output_scale = d.output_scales[k]
-    c.antenna = spec.rf_input - 1
-    c.carrier_hz = spec.carrier_doppler_hz
+    c.rf_input = spec.rf_input
+    c.carrier_doppler_hz = spec.carrier_doppler_hz
     c.code_doppler_hz = spec.code_doppler_hz
     c.code_phase = spec.code_phase_chips
-    c.valid_at = spec.application_sample_index
+    c.application_sample_index = spec.application_sample_index
     c.attempt = 0
     d.arms += 1
     _schedule_arm!(d, channel)
@@ -474,13 +475,15 @@ function _schedule_arm!(d::TDMDriver, channel::Integer)
     r = d.regs
     now = sample_count(d, 1)
     start = now + d.arm_lead_samples
-    rate = c.nominal_code_hz + c.code_doppler_hz
-    kw = code_word(rate, d.fs)
-    cw = carrier_word(c.carrier_hz, d.fs)
+    rate = c.chip_rate_hz + c.code_doppler_hz
+    kw = code_word(rate, d.sampling_frequency)
+    cw = carrier_word(c.carrier_doppler_hz, d.sampling_frequency)
     # The handover's prompt phase carried to the start sample, then `lead` samples on.
     step = kw / 4294967296.0
     earliest = mod(
-        c.code_phase + (start - c.valid_at) * (rate / d.fs) + c.lead * step,
+        c.code_phase +
+        (start - c.application_sample_index) * (rate / d.sampling_frequency) +
+        c.lead * step,
         Float64(c.code_length),
     )
     chip = floor(Int, earliest)
@@ -494,11 +497,11 @@ function _schedule_arm!(d::TDMDriver, channel::Integer)
     d.next_assign_id = d.next_assign_id == 0xFFFF ? 0x0001 : d.next_assign_id + 0x0001
     taps = UInt32(0)
     for t = 1:MAX_TAPS
-        taps |= UInt32(c.offsets[t]) << (5 * (t - 1))
+        taps |= UInt32(c.history_offsets[t]) << (5 * (t - 1))
     end
-    taps |= UInt32(c.num_taps) << 25
+    taps |= UInt32(c.num_correlators) << 25
     misc =
-        UInt32(c.lead) | UInt32(c.warmup) << 5 | UInt32(c.antenna) << 10 |
+        UInt32(c.lead) | UInt32(c.warmup) << 5 | UInt32(c.rf_input - 1) << 10 |
         UInt32(c.assign_id) << 16
     reg_write(d.io, r.s_carrier_freq, cw)
     reg_write(d.io, r.s_code_freq, UInt32(kw))

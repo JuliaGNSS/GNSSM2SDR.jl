@@ -5,11 +5,11 @@
 ```@docs
 GNSSM2SDR
 start_raw_stream
-RawStream
-device_sample_origin
-enable_tagging!
+sample_index_offset
 gnss_loop_command
-default_loop_executable
+GNSSM2SDR.RawStream
+GNSSM2SDR.enable_tagging!
+GNSSM2SDR.default_loop_executable
 ```
 
 ## M2SDRLoop: the loop process
@@ -30,15 +30,15 @@ stop_device!
 ### Reaching the gateware
 
 ```@docs
-TDMIO
 LitePCIeTDM
+LiteXCSR
 TDMEmulator
 feed!
-TDMRegs
-reg_read
-reg_write
-LiteXCSR
-DMAWriterStream
+M2SDRLoop.TDMIO
+M2SDRLoop.TDMRegs
+M2SDRLoop.reg_read
+M2SDRLoop.reg_write
+M2SDRLoop.DMAWriterStream
 ```
 
 ### Replica
@@ -53,9 +53,9 @@ M2SDRLoop.CARRIER_GAIN
 ### Record format
 
 ```@docs
-TDMRecord
-decode_record
-TDMCapabilities
-decode_capabilities
-tap_layout
+M2SDRLoop.TDMRecord
+M2SDRLoop.decode_record
+M2SDRLoop.TDMCapabilities
+M2SDRLoop.decode_capabilities
+M2SDRLoop.tap_layout
 ```

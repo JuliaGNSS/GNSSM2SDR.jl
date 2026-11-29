@@ -128,9 +128,10 @@ const CARRIER_GAIN =
     ) / (1 << CARRIER_LUT_BITS)
 
 # Signed and unsigned fixed-point words.
-carrier_word(freq_hz::Float64, fs::Float64) =
-    UInt32(mod(round(Int64, freq_hz / fs * 4294967296.0), Int64(4294967296)))
-code_word(rate_hz::Float64, fs::Float64) = round(Int64, rate_hz / fs * 4294967296.0)
+carrier_word(freq_hz::Float64, sampling_freq::Float64) =
+    UInt32(mod(round(Int64, freq_hz / sampling_freq * 4294967296.0), Int64(4294967296)))
+code_word(rate_hz::Float64, sampling_freq::Float64) =
+    round(Int64, rate_hz / sampling_freq * 4294967296.0)
 
 # Two's complement of a 32-bit field.
 @inline signed32(x::UInt64) = Int64(reinterpret(Int32, UInt32(x & 0xFFFFFFFF)))
@@ -139,13 +140,14 @@ code_word(rate_hz::Float64, fs::Float64) = round(Int64, rate_hz / fs * 429496729
     TDMRecord
 
 One 64-byte block off DMA1, decoded: a correlator dump, an epoch strobe or
-padding (`kind`). Channels are the gateware's, counted from 0.
+padding (`kind`). Channels are the gateware's, counted from 0; `rf_input` is
+1 for RX1 and 2 for RX2.
 """
 struct TDMRecord
     kind::Int
     channel::Int
     num_taps::Int
-    antenna::Int
+    rf_input::Int
     flags::Int
     assign_id::UInt16
     sample_index::Int64
@@ -182,7 +184,7 @@ function decode_record(buf::Vector{UInt8}, offset::Int)
         Int((w0 >> 20) & 0xF),
         Int((w0 >> 24) & 0xFF),
         Int((w0 >> 32) & 0x7),
-        Int((w0 >> 35) & 0x1),
+        Int((w0 >> 35) & 0x1) + 1,
         Int((w0 >> 36) & 0x3F),
         UInt16((w0 >> 48) & 0xFFFF),
         Int64(w1 & 0xFFFFFFFFFFFF),

@@ -48,7 +48,7 @@ sudo setcap cap_sys_nice+ep M2SDRLoop/build/gnss_loop
 Set `JULIA` and `JULIAC` to use other binaries than `julia +1.13` and `juliac`.
 
 [`gnss_loop_command`](@ref) uses `M2SDRLoop/build/gnss_loop` by default (see
-[`default_loop_executable`](@ref)).
+[`GNSSM2SDR.default_loop_executable`](@ref)).
 
 ## 4. RF front end
 
@@ -59,5 +59,5 @@ at 4 MS/s:
 m2sdr_rf --sample-rate 4e6 --bandwidth 4e6 --rx-freq 1575.42e6 --rx-gain 60 --channel-layout 2t2r
 ```
 
-The sample rate must match the `fs` you give [`gnss_loop_command`](@ref) and
-`GNSSReceiver.receive`.
+The sample rate must match the `sampling_frequency` you give
+[`gnss_loop_command`](@ref) and `GNSSReceiver.receive`.

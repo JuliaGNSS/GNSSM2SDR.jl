@@ -29,11 +29,11 @@ segment under `/dev/shm`. The loop arithmetic comes from
 using GNSSM2SDR, GNSSReceiver, GNSSSignals, Unitful
 
 csr = "build/gnss_tdm_m2_x1_ch24_code4096/csr.csv"
-raw = start_raw_stream(; csr, chunk = 4000, antenna = 2)
+raw = start_raw_stream(; csr, chunk = 4000, rf_input = 2)
 loop = HardwareLoop("/dev/shm/gnss-loop-m2sdr0";
-                    spawn = gnss_loop_command(; csr, antenna = 2))
+                    spawn = gnss_loop_command(; csr, rf_input = 2))
 data = receive(loop, raw.channel, GPSL1CA(), 4e6u"Hz";
-               device_sample_origin = () -> device_sample_origin(raw))
+               device_sample_origin = () -> sample_index_offset(raw))
 ```
 
 `examples/receiver.jl` runs GPS L1 C/A end to end:
