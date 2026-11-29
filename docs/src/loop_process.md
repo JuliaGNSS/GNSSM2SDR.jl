@@ -14,22 +14,22 @@ gnss_loop --csr=CSR_CSV [options]
 | option | meaning | default |
 |---|---|---|
 | `--csr=PATH` | the gateware's `csr.csv` (required) | |
-| `--fs=HZ` | sample rate | `4e6` |
-| `--channels=N` | hardware channels to drive | all the gateware has |
-| `--antenna=K` | RF input of the band (1 = RX1, 2 = RX2). The noise reference correlates on it; satellites use the input the receiver arms them on | `1` |
-| `--nco-update-interval=SAMPLES` | how often the loops commit NCO commands | `fs / 1000` |
-| `--strobe=SAMPLES` | epoch-strobe period | `fs / 4000` |
+| `--sampling-frequency=HZ` | sampling frequency | `4e6` |
+| `--num-channels=N` | hardware channels to drive | all the gateware has |
+| `--rf-input=K` | RF input of the band (1 = RX1, 2 = RX2). The noise reference correlates on it; satellites use the input the receiver arms them on | `1` |
+| `--nco-update-interval=SAMPLES` | how often the loops commit NCO commands | sampling frequency / 1000 |
+| `--strobe-period=SAMPLES` | epoch-strobe period | sampling frequency / 4000 |
 | `--flush-us=US` | pad a partly filled DMA buffer after this long | `100` |
-| `--arm-lead=SAMPLES` | how far ahead of the sample counter an arm starts | `fs / 500` |
+| `--arm-lead=SAMPLES` | how far ahead of the sample counter an arm starts | sampling frequency / 500 |
 | `--segment=PATH` | shared-memory segment | `/dev/shm/gnss-loop-m2sdr0` |
 | `--csr-device=PATH` | litepcie CSR device | `/dev/m2sdr0` |
 | `--dma-device=PATH` | DMA1 record device | `/dev/m2sdr1` |
 | `--dma-buffer-size=B` | DMA1 buffer size of the kernel module | `512` |
-| `--signals=LIST` | `GPSL1CA`, `GPSL1CA,GalileoE1B` (BOC(1,1)) or `GPSL1CA,GalileoE1B_CBOC` (needs `--fs` ≥ 12.276 MHz) | `GPSL1CA` |
+| `--signals=LIST` | `GPSL1CA`, `GPSL1CA,GalileoE1B` (BOC(1,1)) or `GPSL1CA,GalileoE1B_CBOC` (needs `--sampling-frequency` ≥ 12.276 MHz) | `GPSL1CA` |
 | `--core=K` | pin the loop thread to CPU core K | |
 | `--fifo=PRIO` | run under `SCHED_FIFO` at PRIO (needs `CAP_SYS_NICE`) | |
 | `--seconds=S` | stop after S seconds | run until shut down |
-| `--report=S` | print a status block every S seconds (0 turns it off) | `10` |
+| `--report-interval=S` | print a status block every S seconds (0 turns it off) | `10` |
 | `--wait-ms=MS` | longest wait for records per pass | `1` |
 
 `gnss_loop --help` prints this list. [`gnss_loop_command`](@ref) builds the
@@ -48,7 +48,7 @@ so that this works without root.
 
 ## Status report
 
-Every `--report` seconds, and once more when it stops, the loop prints a status
+Every `--report-interval` seconds, and once more when it stops, the loop prints a status
 block. Each value is printed on the line after its label. The counters include:
 
 | label | meaning |
@@ -58,7 +58,7 @@ block. Each value is printed on the line after its label. The counters include:
 | `nco_updates_closed`, `records_seen`, `strobes_seen` | progress |
 | `stale_records` | dumps the driver dropped because their assignment id is not the channel's current one |
 | `core_stale_records` | records the loop core dropped because they belong to no armed channel or predate its start |
-| `words_written`, `nco_commands_late` | NCO words written, and NCO commands that took effect after the sample they were due at |
+| `nco_commands_written`, `nco_commands_late` | NCO commands written to the gateware as carrier and code NCO words, and NCO commands that took effect after the sample they were due at |
 | `arms`, `arm_retries`, `arm_failures`, `code_loads` | channel starts and code-memory loads |
 | `lost_record_gaps` | gaps in a channel's dumps from lost records |
 | `dropped_records` | records the loop core had no room to queue |

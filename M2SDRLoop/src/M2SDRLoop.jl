@@ -30,24 +30,11 @@ import HardwareLoopCore:
     wait_records,
     overflowed_channels!
 
-export LiteXCSR,
-    DMAWriterStream,
-    TDMRegs,
-    TDMIO,
-    LitePCIeTDM,
-    TDMEmulator,
-    TDMDriver,
-    TDMRecord,
-    TDMCapabilities,
-    decode_record,
-    decode_capabilities,
-    tap_layout,
-    reg_read,
-    reg_write,
-    feed!,
-    start_device!,
-    stop_device!,
-    loop_main
+# What a caller writes unqualified: the driver, what it reaches the gateware
+# through, and the entry point. The rest of the documented API (the record
+# format, the register map, the I/O interface) is written qualified.
+export TDMDriver,
+    LitePCIeTDM, LiteXCSR, TDMEmulator, feed!, start_device!, stop_device!, loop_main
 
 include("csr.jl")
 include("dma.jl")

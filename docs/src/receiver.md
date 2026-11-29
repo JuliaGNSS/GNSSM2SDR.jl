@@ -19,7 +19,7 @@ M2SDR_RECORD=/path/to/m2sdr_record \
 ```
 
 The arguments are the gateware's `csr.csv`, the run time in seconds (default
-300) and the antenna input (1 = RX1, 2 = RX2; default 2). Environment variables
+300) and the RF input (1 = RX1, 2 = RX2; default 2). Environment variables
 set the recorder binary (`M2SDR_RECORD`), the loop process's log file
 (`GNSS_LOOP_LOG`, default `/tmp/gnss_loop.log`) and GNSSReceiver's debug output
 (`GNSS_DEBUG=1`).
@@ -36,19 +36,20 @@ horizontal error was 9 m.
 ### The raw stream
 
 ```julia
-raw = start_raw_stream(; csr = "path/to/csr.csv", chunk = 4000, antenna = 2)
+raw = start_raw_stream(; csr = "path/to/csr.csv", chunk = 4000, rf_input = 2)
 ```
 
 [`start_raw_stream`](@ref) turns on the gateware's sample tags, starts
-`m2sdr_record` and returns a [`RawStream`](@ref). Its `channel` is a
-`SignalChannel` of `Complex{Int16}` chunks from one antenna.
+`m2sdr_record` and returns a [`GNSSM2SDR.RawStream`](@ref). Its `channel` is a
+`SignalChannel` of `Complex{Int16}` chunks from one RF input.
 
 The gateware tags every RX word with its device sample index. The reader
 decodes the tags, so it knows which device sample the first host sample is
-([`device_sample_origin`](@ref)). Every acquisition handover is stated against
-this origin, so the loop process starts each channel at exactly the sample that
+([`sample_index_offset`](@ref)). Every acquisition handover is stated against
+this offset, so the loop process starts each channel at exactly the sample that
 acquisition measured. When a DMA buffer is lost, the reader fills the hole with
-zeros, so host sample `k` stays device sample `origin + k` for the whole run.
+zeros, so host sample `k` stays device sample `sample_index_offset + k` for the
+whole run.
 `raw.gap_samples[]` counts the zero-filled samples, and `raw.resyncs[]` counts
 how often the tags had to be locked onto again.
 
@@ -67,7 +68,7 @@ unprivileged pipe cannot grow past `/proc/sys/fs/pipe-max-size`.
 
 ```julia
 loop = HardwareLoop("/dev/shm/gnss-loop-m2sdr0";
-                    spawn = gnss_loop_command(; csr = "path/to/csr.csv", antenna = 2,
+                    spawn = gnss_loop_command(; csr = "path/to/csr.csv", rf_input = 2,
                                               log = "/tmp/gnss_loop.log"))
 ```
 
@@ -76,14 +77,15 @@ it starts the loop process first. [`gnss_loop_command`](@ref) builds that
 command. Its keywords map to the [command-line options](loop_process.md) of
 `gnss_loop`. The most important are:
 
-- `antenna`: the RF input of the band, which must be the same as the raw
+- `rf_input`: the RF input of the band, which must be the same as the raw
   stream's;
 - `fifo`: the `SCHED_FIFO` priority (default 50; `nothing` for the default
   scheduler);
 - `core`: a CPU core to pin the loop thread to;
 - `signals`: `"GPSL1CA"`, `"GPSL1CA,GalileoE1B"` or `"GPSL1CA,GalileoE1B_CBOC"`
   (the one the receiver tracks; see [Signals](index.md#Signals));
-- `report` and `log`: how often the loop prints its status and where to.
+- `report_interval` (for example `10u"s"`) and `log`: how often the loop prints
+  its status and where to.
 
 You can also start `gnss_loop` yourself, for example under a service manager,
 and attach to its segment without `spawn`.
@@ -92,7 +94,7 @@ and attach to its segment without `spawn`.
 
 ```julia
 data = receive(loop, raw.channel, GPSL1CA(), 4e6u"Hz";
-               device_sample_origin = () -> device_sample_origin(raw))
+               sample_index_offset = () -> sample_index_offset(raw))
 for d in data
     # d.pvt, d.sat_data, d.runtime
 end

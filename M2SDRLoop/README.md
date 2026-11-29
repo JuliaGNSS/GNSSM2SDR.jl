@@ -12,7 +12,7 @@ Tracking, no tasks), so `juliac --trim=safe` builds the executable:
 
 ```sh
 ./build.sh              # on the target: Julia 1.13 + the JuliaC app
-build/gnss_loop --csr=path/to/csr.csv --antenna=2 [--fifo=50] [--core=K] [--seconds=S]
+build/gnss_loop --csr=path/to/csr.csv --rf-input=2 [--fifo=50] [--core=K] [--seconds=S]
 ```
 
 `build/gnss_loop --help` lists the options. `--fifo=PRIO` runs the loop under

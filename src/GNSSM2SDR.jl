@@ -9,21 +9,23 @@ correlates every channel; the tracking loops are closed by a separate,
 allocation-free process (`gnss_loop`, built from the `M2SDRLoop` sub-package
 with `juliac --trim=safe`); acquisition, decoding and PVT run in the receiver
 process off the raw sample stream. This package is the receiver's side of the
-board: the tagged raw stream, the device-sample origin, and the command that
+board: the tagged raw stream, its sample index offset, and the command that
 starts the loop process.
 
 ```julia
 using GNSSM2SDR, GNSSReceiver, GNSSSignals, Unitful
 csr = "build/gnss_tdm_m2_x1_ch24_code4096/csr.csv"
-raw = start_raw_stream(; csr, chunk = 4000, antenna = 2)
-loop =
-    HardwareLoop("/dev/shm/gnss-loop-m2sdr0"; spawn = gnss_loop_command(; csr, antenna = 2))
+raw = start_raw_stream(; csr, chunk = 4000, rf_input = 2)
+loop = HardwareLoop(
+    "/dev/shm/gnss-loop-m2sdr0";
+    spawn = gnss_loop_command(; csr, rf_input = 2),
+)
 data = receive(
     loop,
     raw.channel,
     GPSL1CA(),
     4e6u"Hz";
-    device_sample_origin = () -> device_sample_origin(raw),
+    sample_index_offset = () -> sample_index_offset(raw),
 )
 ```
 """
@@ -38,13 +40,9 @@ using Unitful: Hz
 using M2SDRLoop
 using M2SDRLoop: LiteXCSR, TDMRegs, LitePCIeTDM, reg_read, reg_write
 
-export RawStream,
-    start_raw_stream,
-    device_sample_origin,
-    enable_tagging!,
-    gnss_loop_command,
-    default_loop_executable,
-    LiteXCSR
+# What a receiver writes unqualified. `RawStream`, `enable_tagging!` and
+# `default_loop_executable` are documented API, written qualified.
+export start_raw_stream, sample_index_offset, gnss_loop_command
 
 include("raw_stream.jl")
 include("loop_command.jl")

@@ -14,7 +14,7 @@ const CARRIER_LUT_BITS = 6
 const CARRIER_AMPLITUDE = 127
 const CHIP_BITS = 20
 const HISTORY = 32
-const MAX_TAPS = 5
+const MAX_CORRELATORS = 5
 const CODE_WORD_BITS = 32
 const MAX_SUBCHIPS = 12
 const AMP_BITS = 7
@@ -51,13 +51,15 @@ const CONTROL_RESET = 0x4
 const CONTROL_TAG = 0x8
 
 """
-The gateware's build limits, decoded from `gnss_caps`.
+The gateware's build limits, decoded from `gnss_caps`: its hardware channels,
+the slots of a TDM round, the correlators per channel, the replica history's length
+in samples and the code memory's size in 32-bit words.
 """
 struct TDMCapabilities
     num_channels::Int
     num_slots::Int
-    max_taps::Int
-    history::Int
+    max_correlators::Int
+    history_length::Int
     code_words::Int
 end
 
@@ -75,32 +77,40 @@ decode_capabilities(word::Integer) = TDMCapabilities(
 )
 
 """
-    tap_layout(shifts) -> (lead, offsets, warmup)
+    correlator_layout(correlator_sample_offsets, num_correlators)
+        -> (lead, history_offsets, warmup)
 
-The gateware's view of a tap layout given as sample shifts (positive = early,
-in record order): the code NCO runs `lead` samples ahead of the prompt, tap `k`
-reads replica-history entry `offsets[k] = lead - shifts[k]`, and `warmup`
-samples fill the history before the first one is integrated. `nothing` if the
-shifts do not fit the history.
+The gateware's view of an arm's correlator sample offsets (positive = early, in
+record order): the code NCO runs `lead` samples ahead of the prompt, correlator
+`k` reads replica-history entry
+`history_offsets[k] = lead - correlator_sample_offsets[k]`, and `warmup` samples
+fill the history before the first one is integrated. `nothing` if the offsets do
+not fit the history.
 """
-function tap_layout(shifts::NTuple{N,<:Integer}, num_taps::Integer) where {N}
+function correlator_layout(
+    correlator_sample_offsets::NTuple{N,<:Integer},
+    num_correlators::Integer,
+) where {N}
     # Bound once, never reassigned: the closure below must not box it (a boxed
     # capture is a dynamic call `--trim` refuses).
-    lead = _lead(shifts, num_taps)
-    offsets = ntuple(k -> k <= num_taps ? lead - Int(shifts[k]) : 0, Val(MAX_TAPS))
+    lead = _lead(correlator_sample_offsets, num_correlators)
+    history_offsets = ntuple(
+        k -> k <= num_correlators ? lead - Int(correlator_sample_offsets[k]) : 0,
+        Val(MAX_CORRELATORS),
+    )
     warmup = lead
-    for k = 1:num_taps
-        d = offsets[k]
+    for k = 1:num_correlators
+        d = history_offsets[k]
         (0 <= d < HISTORY) || return nothing
         warmup = max(warmup, d)
     end
-    (lead, offsets, warmup)
+    (lead, history_offsets, warmup)
 end
 
-function _lead(shifts::Tuple, num_taps::Integer)
+function _lead(correlator_sample_offsets::Tuple, num_correlators::Integer)
     lead = 0
-    for k = 1:num_taps
-        lead = max(lead, Int(shifts[k]))
+    for k = 1:num_correlators
+        lead = max(lead, Int(correlator_sample_offsets[k]))
     end
     lead
 end
@@ -128,9 +138,10 @@ const CARRIER_GAIN =
     ) / (1 << CARRIER_LUT_BITS)
 
 # Signed and unsigned fixed-point words.
-carrier_word(freq_hz::Float64, fs::Float64) =
-    UInt32(mod(round(Int64, freq_hz / fs * 4294967296.0), Int64(4294967296)))
-code_word(rate_hz::Float64, fs::Float64) = round(Int64, rate_hz / fs * 4294967296.0)
+carrier_word(freq_hz::Float64, sampling_freq::Float64) =
+    UInt32(mod(round(Int64, freq_hz / sampling_freq * 4294967296.0), Int64(4294967296)))
+code_word(rate_hz::Float64, sampling_freq::Float64) =
+    round(Int64, rate_hz / sampling_freq * 4294967296.0)
 
 # Two's complement of a 32-bit field.
 @inline signed32(x::UInt64) = Int64(reinterpret(Int32, UInt32(x & 0xFFFFFFFF)))
@@ -139,23 +150,24 @@ code_word(rate_hz::Float64, fs::Float64) = round(Int64, rate_hz / fs * 429496729
     TDMRecord
 
 One 64-byte block off DMA1, decoded: a correlator dump, an epoch strobe or
-padding (`kind`). Channels are the gateware's, counted from 0.
+padding (`kind`). Channels are the gateware's, counted from 0; `rf_input` is
+1 for RX1 and 2 for RX2.
 """
 struct TDMRecord
     kind::Int
     channel::Int
-    num_taps::Int
-    antenna::Int
+    num_correlators::Int
+    rf_input::Int
     flags::Int
-    assign_id::UInt16
+    assignment_id::UInt16
     sample_index::Int64
-    integrated::Int64
+    num_integrated_samples::Int64
     code_chip::Int64
     code_frac20::Int64
-    taps::NTuple{MAX_TAPS,ComplexF64}
+    correlator_outputs::NTuple{MAX_CORRELATORS,ComplexF64}
 end
 
-const EMPTY_TAPS = ntuple(_ -> complex(0.0, 0.0), Val(MAX_TAPS))
+const EMPTY_CORRELATOR_OUTPUTS = ntuple(_ -> complex(0.0, 0.0), Val(MAX_CORRELATORS))
 
 @inline function _word(buf::Vector{UInt8}, offset::Int)
     GC.@preserve buf unsafe_load(Ptr{UInt64}(pointer(buf) + offset))
@@ -170,11 +182,11 @@ the magic is padding.
 function decode_record(buf::Vector{UInt8}, offset::Int)
     w0 = _word(buf, offset)
     if (w0 & 0xFFFF) != RECORD_MAGIC
-        return TDMRecord(KIND_PAD, 0, 0, 0, 0, 0x0000, 0, 0, 0, 0, EMPTY_TAPS)
+        return TDMRecord(KIND_PAD, 0, 0, 0, 0, 0x0000, 0, 0, 0, 0, EMPTY_CORRELATOR_OUTPUTS)
     end
     w1 = _word(buf, offset + 8)
     w2 = _word(buf, offset + 16)
-    taps = ntuple(Val(MAX_TAPS)) do k
+    correlator_outputs = ntuple(Val(MAX_CORRELATORS)) do k
         w = _word(buf, offset + 16 + 8k)
         complex(Float64(signed32(w)), Float64(signed32(w >> 32)))
     end
@@ -182,14 +194,14 @@ function decode_record(buf::Vector{UInt8}, offset::Int)
         Int((w0 >> 20) & 0xF),
         Int((w0 >> 24) & 0xFF),
         Int((w0 >> 32) & 0x7),
-        Int((w0 >> 35) & 0x1),
+        Int((w0 >> 35) & 0x1) + 1,
         Int((w0 >> 36) & 0x3F),
         UInt16((w0 >> 48) & 0xFFFF),
         Int64(w1 & 0xFFFFFFFFFFFF),
         Int64(w2 & 0xFFFFFF),
         Int64((w2 >> 24) & 0xFFFFF),
         Int64((w2 >> 44) & 0xFFFFF),
-        taps,
+        correlator_outputs,
     )
 end
 

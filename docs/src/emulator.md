@@ -4,7 +4,7 @@
 file, the commands, the channel engine and the record stream, all in the
 gateware's integer arithmetic. It is a port of gnss-m2sdr's
 `gnss_m2sdr/tdm/model.py`, which the gateware is checked against record for
-record. It implements the same [`TDMIO`](@ref) calls as the board
+record. It implements the same [`M2SDRLoop.TDMIO`](@ref) calls as the board
 ([`LitePCIeTDM`](@ref)), so the driver cannot tell the two apart.
 
 The `M2SDRLoop` tests use it to run the driver and a closed loop without
@@ -21,9 +21,8 @@ using M2SDRLoop, HardwareLoopCore, HardwareLoopProtocol, GNSSSignals
 using M2SDRLoop: emulator_regs
 const HLP = HardwareLoopProtocol
 
-fs = 4e6
-emu = TDMEmulator(; n_channels = 4)
-driver = TDMDriver(emu, emulator_regs(), (GPSL1CA(),); fs)
+emu = TDMEmulator(; num_channels = 4)
+driver = TDMDriver(emu, emulator_regs(), (GPSL1CA(),); sampling_frequency_hz = 4e6)
 start_device!(driver)
 
 segment = create_segment(nothing, SegmentConfig(; channel_count = 4,
@@ -39,7 +38,7 @@ try_publish!(command_ring(segment), CommandTag(HLP.COMMAND_ARM, 1, 1), ArmComman
 
 for block = 1:1500
     samples = ...            # 4000 Complex{Int16} samples, 12-bit range
-    feed!(emu, samples)      # one antenna; pass a second vector for RX2
+    feed!(emu, samples)      # RX1; pass a second vector for RX2
     service_pass!(core; wait_ms = 0)
     # Read the loop states from event_ring(segment, 1) here.
 end

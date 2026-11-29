@@ -1,8 +1,10 @@
 using Test
 using GNSSM2SDR
-using GNSSM2SDR: TagDecoder, step!, _sext12, _read_raw!
-using M2SDRLoop: M2SDRLoop, TDMRegs, LitePCIeTDM, reg_read
+using GNSSM2SDR:
+    TagDecoder, step!, _sext12, _read_raw!, enable_tagging!, default_loop_executable
+using M2SDRLoop: M2SDRLoop, TDMRegs, LitePCIeTDM, LiteXCSR, reg_read
 using SignalChannels: SignalChannel
+using Unitful: @u_str
 
 # The gateware's tagging (gnss_m2sdr/tdm/engine.py, RXTap) of one word.
 function tag_word(index::Integer, i0, q0, i1, q1)
@@ -84,11 +86,11 @@ end
         fd = ccall(:open, Cint, (Cstring, Cint), path, 0)
         chunk = 1000
         channel = SignalChannel{Complex{Int16},1}(chunk, 1000)
-        origin, gaps, resyncs =
+        offset, gaps, resyncs =
             Threads.Atomic{Int64}(-1), Threads.Atomic{Int64}(0), Threads.Atomic{Int64}(0)
-        _read_raw!(channel, fd, chunk, 1000, 1, origin, gaps, resyncs)
+        _read_raw!(channel, fd, chunk, 1000, 1, offset, gaps, resyncs)
         out = reduce(vcat, [vec(copy(m)) for m in channel])
-        o = origin[]
+        o = offset[]
         @test o >= first
         @test count(iszero, out) == gaps[]
         right(k) =
@@ -105,12 +107,25 @@ end
     @testset "the loop command" begin
         cmd = gnss_loop_command(;
             csr = "/x/csr.csv",
-            antenna = 2,
+            rf_input = 2,
             executable = "/opt/gnss_loop",
             core = 3,
         )
         @test cmd.exec[1] == "/opt/gnss_loop"
-        @test "--antenna=2" in cmd.exec && "--fifo=50" in cmd.exec && "--core=3" in cmd.exec
+        @test "--rf-input=2" in cmd.exec &&
+              "--fifo=50" in cmd.exec &&
+              "--core=3" in cmd.exec
+        # The defaults, and Unitful quantities in any unit, as `receive` takes them.
+        @test "--sampling-frequency=4.0e6" in cmd.exec &&
+              "--report-interval=10.0" in cmd.exec
+        cmd = gnss_loop_command(;
+            csr = "/x/csr.csv",
+            executable = "/opt/gnss_loop",
+            sampling_frequency = 12.5u"MHz",
+            report_interval = 500u"ms",
+        )
+        @test "--sampling-frequency=1.25e7" in cmd.exec &&
+              "--report-interval=0.5" in cmd.exec
     end
 
     @testset "tagging survives in the control register" begin
@@ -129,20 +144,20 @@ end
         write(io, tagged_words(first:(first+8192*4-1), value))
         close(io)
         csr = shadow_csr()
-        stream = start_raw_stream(; csr, chunk = 1000, antenna = 2, command = `cat $path`)
+        stream = start_raw_stream(; csr, chunk = 1000, rf_input = 2, command = `cat $path`)
         @test enable_tagging!(csr) === csr
         @test M2SDRLoop.readl(csr, TDMRegs(csr).control) & M2SDRLoop.CONTROL_TAG != 0
         out = reduce(vcat, [vec(copy(m)) for m in stream.channel])
-        o = device_sample_origin(stream)
+        o = sample_index_offset(stream)
         @test o >= first
         @test stream.gap_samples[] == 0 && stream.resyncs[] == 0
         # Antenna 2 is the second slot pair of each word: zeros here.
         @test all(iszero, out)
         @test close(stream) === stream
-        # RX1 carries the samples, from the origin on.
-        stream = start_raw_stream(; csr, chunk = 1000, antenna = 1, command = `cat $path`)
+        # RX1 carries the samples, from the sample index offset on.
+        stream = start_raw_stream(; csr, chunk = 1000, rf_input = 1, command = `cat $path`)
         out = reduce(vcat, [vec(copy(m)) for m in stream.channel])
-        o = device_sample_origin(stream)
+        o = sample_index_offset(stream)
         @test out == [Complex{Int16}(value(o + k), -value(o + k)) for k = 0:(length(out)-1)]
         close(stream)
         rm(path)
@@ -150,7 +165,7 @@ end
 
     @testset "a raw stream that never names its first sample" begin
         stream = start_raw_stream(; csr = shadow_csr(), chunk = 1000, command = `sleep 30`)
-        @test_throws ErrorException device_sample_origin(stream; timeout = 0.1)
+        @test_throws ErrorException sample_index_offset(stream; timeout = 0.1)
         # Closing stops the recorder, and the reader with it.
         close(stream)
         @test !process_running(stream.recorder) && istaskdone(stream.reader)
@@ -178,7 +193,7 @@ end
 
     @testset "raw stream arguments" begin
         csr = shadow_csr()
-        @test_throws ArgumentError start_raw_stream(; csr, chunk = 1000, antenna = 3)
+        @test_throws ArgumentError start_raw_stream(; csr, chunk = 1000, rf_input = 3)
         @test_throws ArgumentError start_raw_stream(; csr, chunk = 0)
         # A csr.csv path opens the board's CSR device.
         @test_throws SystemError start_raw_stream(;
@@ -194,13 +209,13 @@ end
             csr = "/x/csr.csv",
             executable = "/opt/gnss_loop",
             fifo = nothing,
-            channels = 8,
+            num_channels = 8,
             log = "/tmp/loop.log",
             extra = ["--seconds=5"],
         )
         @test cmd isa Base.CmdRedirect
         exec = cmd.cmd.cmd.exec
-        @test "--channels=8" in exec && "--seconds=5" in exec
+        @test "--num-channels=8" in exec && "--seconds=5" in exec
         @test !any(startswith("--fifo"), exec)
     end
 end
