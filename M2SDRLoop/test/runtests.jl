@@ -302,6 +302,33 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         end == 2
     end
 
+    @testset "the replica's carrier phase is zero at the assignment start" begin
+        emu = TDMEmulator(; num_channels = 2)
+        d = new_driver(emu)
+        start_device!(d)
+        spec = ArmSpec(
+            GPSL1CA(),
+            5,
+            1234.5,
+            0.0,
+            0.0,
+            0,
+            (Int32(-2), Int32(0), Int32(2), Int32(0), Int32(0)),
+            3,
+            1,
+            1,
+            1,
+            FS,
+        )
+        @test arm!(d, 1, spec) == ARM_ACCEPTED
+        c = d.channels[1]
+        @test c.warmup > 0
+        # Through the sample before the assignment start: the phase the
+        # emulator holds is the one it mixes the assignment's first sample with.
+        feed!(emu, zeros(Complex{Int16}, c.start + c.warmup))
+        @test emu.channels[1].carrier_phase == 0
+    end
+
     @testset "a dump of a pending assignment confirms it" begin
         rng = MersenneTwister(2)
         emu = TDMEmulator(; num_channels = 2)
