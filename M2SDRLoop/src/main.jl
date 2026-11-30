@@ -153,12 +153,15 @@ function serve(
     wait_ms::Int,
 )
     caps = driver_capabilities(driver)
-    # Room for a few seconds of events while the receiver is busy (an acquisition).
+    # Room for a few seconds of events while the receiver is busy (an
+    # acquisition). The signal table tells the receiver each signal's pull-in
+    # range, to size its acquisition's Doppler bins by.
     segment = create_segment(
         segment_path,
         SegmentConfig(;
             channel_count = caps.num_channels,
             bands = caps.bands,
+            signals = signal_table_entries(signals),
             event_capacity = 16384,
         ),
     )

@@ -26,7 +26,8 @@ driver = TDMDriver(emu, emulator_regs(), (GPSL1CA(),); sampling_frequency = 4e6)
 start_device!(driver)
 
 segment = create_segment(nothing, SegmentConfig(; channel_count = 4,
-                                                 bands = driver_capabilities(driver).bands))
+                                                 bands = driver_capabilities(driver).bands,
+                                                 signals = signal_table_entries((GPSL1CA(),))))
 core = LoopCore(driver, (GPSL1CA(),), segment)
 
 # Hand PRN 11 to channel 1, as the receiver would after acquisition.

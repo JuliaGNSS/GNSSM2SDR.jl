@@ -573,7 +573,11 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         start_device!(d)
         seg = create_segment(
             nothing,
-            SegmentConfig(; channel_count = 4, bands = driver_capabilities(d).bands),
+            SegmentConfig(;
+                channel_count = 4,
+                bands = driver_capabilities(d).bands,
+                signals = signal_table_entries((GPSL1CA(),)),
+            ),
         )
         core = LoopCore(d, (GPSL1CA(),), seg)
         prn, doppler, code_phase = 11, -2350.0, 500.0
@@ -905,6 +909,7 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         @test count(==("sample_count"), lines) >= 2
         @test "record_age_overflow_count" in lines && "gc_pauses" in lines
         seg = attach_segment(path)
+        @test signal_table(seg) == signal_table_entries((GPSL1CA(),))
         @test loop_state(seg) == HLP.LOOP_STATE_STOPPED
         close(seg)
     end
@@ -921,7 +926,11 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         start_device!(d)
         seg = create_segment(
             nothing,
-            SegmentConfig(; channel_count = 4, bands = driver_capabilities(d).bands),
+            SegmentConfig(;
+                channel_count = 4,
+                bands = driver_capabilities(d).bands,
+                signals = signal_table_entries(signals),
+            ),
         )
         core = LoopCore(d, signals, seg)
         try_publish!(
@@ -954,7 +963,11 @@ e1_spec(prn, doppler, code_phase) = ArmSpec(
         start_device!(d)
         seg = create_segment(
             nothing,
-            SegmentConfig(; channel_count = 4, bands = driver_capabilities(d).bands),
+            SegmentConfig(;
+                channel_count = 4,
+                bands = driver_capabilities(d).bands,
+                signals = signal_table_entries(signals),
+            ),
         )
         core = LoopCore(d, signals, seg)
         prn, doppler, code_phase = 4, 1730.0, 2000.0
