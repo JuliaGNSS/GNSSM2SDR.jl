@@ -505,7 +505,10 @@ function _schedule_arm!(d::TDMDriver, channel::Integer)
         UInt32(c.assign_id) << 16
     reg_write(d.io, r.s_carrier_freq, cw)
     reg_write(d.io, r.s_code_freq, UInt32(kw))
-    reg_write(d.io, r.s_carrier_phase, 0)
+    # The gateware zeroes the carrier phase at `start`, but the channel's
+    # assignment starts `warmup` samples later, where HardwareLoopCore takes the
+    # replica's carrier phase to be zero: preload the phase those samples advance.
+    reg_write(d.io, r.s_carrier_phase, zero(UInt32) - UInt32(c.warmup) * cw)
     reg_write(d.io, r.s_code_frac, UInt32(frac))
     reg_write(d.io, r.s_code_chip, chip)
     reg_write(d.io, r.s_code_length, c.code_length)
