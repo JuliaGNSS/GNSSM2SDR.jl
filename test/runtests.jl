@@ -219,3 +219,5 @@ end
         @test !any(startswith("--fifo"), exec)
     end
 end
+
+include("api.jl")
