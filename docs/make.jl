@@ -14,6 +14,7 @@ makedocs(;
         "loop_process.md",
         "emulator.md",
         "api.md",
+        "glossary.md",
     ],
 )
 
