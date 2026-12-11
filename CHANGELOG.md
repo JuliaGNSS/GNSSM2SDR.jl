@@ -1,10 +1,12 @@
 # Changelog
 
-# 1.0.0 (2026-10-20)
+# 1.0.0 (2026-12-11)
 
 
 * build(deps)!: run gnss_loop on HardwareLoopCore 2 ([49f5d72](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/49f5d72630e3d656a7f820f49be4f4c48431f022)), closes [HardwareLoopCore#25](https://github.com/HardwareLoopCore/issues/25)
 * feat!: drive gnss-m2sdr's TDM correlator gateware ([567582e](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/567582ef4997f85b55d3f7ed4531bf3ddd4bd7b4))
+* feat(gnss_loop)!: run gnss_loop on HardwareLoopCore 3, HardwareLoopProtocol 4 and GNSSSignals 5 ([9d98c03](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/9d98c03eaaa652a79fa3dfc1d663422051537669))
+* refactor!: name the API as the JuliaGNSS packages do, and export only what a caller writes ([a68fa12](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/a68fa1266587f7e5c3a4d59f76a316d9995f5c9d))
 
 
 ### Bug Fixes
@@ -19,6 +21,7 @@
 * **example:** give examples/ its own environment ([24e2c7a](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/24e2c7ab8a3c7db29d2fdc69320ddf466bdc472f))
 * **gnss_loop:** refuse Galileo E1B as CBOC below 12.276 MHz ([2204cf3](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/2204cf3400eafec7afebdb42ac19b6034a6c01a5))
 * **gnss_loop:** reject an unknown --signals list and an out-of-range --core ([dda7df2](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/dda7df2707e5484b49e49000e34d32d37640bcf7))
+* **gnss_loop:** report the replica history's span, so CBOC gets a noise reference ([0bd8c43](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/0bd8c433d7217874560119ee4fcc05bd5d9ad9ac))
 * hold NCO words until their scheduled sample instead of applying on arrival ([30d5de9](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/30d5de9214d198f6f76b3c82dc99d3f0983f52ec)), closes [JuliaGNSS/GNSSReceiver.jl#129](https://github.com/JuliaGNSS/GNSSReceiver.jl/issues/129)
 * keep the real-time paths off Julia's event loop and scheduler ([e483655](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/e4836557ea4fe487415d2ca4b3afbbe855cbb797)), closes [GNSSReceiver.jl#107](https://github.com/GNSSReceiver.jl/issues/107)
 * NCO commit latency, code-doppler semantics, poller active-mask ([33ea031](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/33ea0313ab44d9d3e56f9764001b49a1f2d84cf6))
@@ -35,6 +38,7 @@
 * rotate the poller scan origin; dedup NCO commits ([68c989b](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/68c989bae6b9a7633344f43a34b0e4fa60c3062f))
 * self-heal a stale DMA writer lock (driver keeps it past fd close) ([ffecf06](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/ffecf0661dc4a269af84d7fee09c5ffcdf5c41b2))
 * start the DMA writer before reading the record stream ([1f96151](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/1f96151ab2fe4bd234307f73f5ee742c2337fdea)), closes [JuliaGNSS/GNSSReceiver.jl#107](https://github.com/JuliaGNSS/GNSSReceiver.jl/issues/107)
+* **tdm_driver:** start the replica's carrier phase at zero on the assignment start ([bf31277](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/bf31277929fefc94f4f9e53448e4449c15cb1fa1))
 * yield in the handover armed-wait spin ([1d251e1](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/1d251e1f05243661129dbd9e54b06e999b657c46))
 
 
@@ -62,6 +66,50 @@
 
 ### BREAKING CHANGES
 
+* keywords, options and exports are renamed, without
+deprecated aliases.
+- device_sample_origin(raw) is sample_index_offset(raw), and RawStream's
+  origin field sample_index_offset. GNSSReceiver's receive takes it under the
+  same name: sample_index_offset = () -> sample_index_offset(raw).
+- start_raw_stream's antenna is rf_input.
+- gnss_loop_command's fs = 4e6, antenna, channels and report = 10 are
+  sampling_frequency = 4e6u"Hz", rf_input, num_channels and
+  report_interval = 10u"s".
+- TDMDriver's fs, n_channels, antenna and strobe_period are
+  sampling_frequency_hz, num_channels, rf_input and strobe_period_samples, and
+  its counters words_written and words_skipped are nco_commands_written and
+  nco_commands_skipped; TDMEmulator's n_channels is num_channels; feed!'s
+  second block is RX2's.
+- M2SDRLoop.tap_layout(shifts, num_taps) is
+  correlator_layout(correlator_sample_offsets, num_correlators), and returns
+  the history offsets; MAX_TAPS is MAX_CORRELATORS; TDMRecord's num_taps,
+  taps, integrated and assign_id are num_correlators, correlator_outputs,
+  num_integrated_samples and assignment_id; TDMCapabilities' max_taps and
+  history are max_correlators and history_length.
+- gnss_loop's --fs, --channels, --antenna, --strobe and --report are
+  --sampling-frequency, --num-channels, --rf-input, --strobe-period and
+  --report-interval; its report labels channels, strobe_period and
+  words_written are num_channels, strobe_period_samples and
+  nco_commands_written.
+- GNSSM2SDR exports start_raw_stream, sample_index_offset and
+  gnss_loop_command; RawStream, enable_tagging!, default_loop_executable and
+  LiteXCSR are written qualified.
+- M2SDRLoop exports TDMDriver, LitePCIeTDM, LiteXCSR, TDMEmulator, feed!,
+  start_device!, stop_device! and loop_main; TDMIO, TDMRegs, reg_read,
+  reg_write, DMAWriterStream, TDMRecord, decode_record, TDMCapabilities,
+  decode_capabilities and correlator_layout are written qualified.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* gnss_loop speaks HardwareLoopProtocol 4; a receiver must
+attach with HardwareLoopProtocol 4 and pass no replica amplitude.
+--signals=GPSL1CA,GalileoE1B now tracks E1B's BOC(1,1) component (formerly
+GalileoE1B_BOC11, which is refused); the full CBOC is
+--signals=GPSL1CA,GalileoE1B_CBOC. --epoch is --nco-update-interval. The
+status labels epochs_folded, words_late and stale_dumps are
+nco_updates_closed, nco_commands_late and core_stale_records, and the
+first report line pair is nco_update_interval_samples.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 * gnss_loop speaks HardwareLoopProtocol 3; a receiver must
 attach with HardwareLoopProtocol 3 (GNSSReceiver's hardware path from the
 release that requires it).
