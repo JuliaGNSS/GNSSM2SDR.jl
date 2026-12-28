@@ -32,7 +32,7 @@ data = receive(
 module GNSSM2SDR
 
 using GNSSSignals
-using SignalChannels: SignalChannel
+using SignalChannels: SignalChannel, BufferPool, next_buffer!
 using Unitful
 using Unitful: Hz
 
