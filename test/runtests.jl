@@ -88,7 +88,7 @@ end
         channel = SignalChannel{Complex{Int16},1}(chunk, 1000)
         offset, gaps, resyncs =
             Threads.Atomic{Int64}(-1), Threads.Atomic{Int64}(0), Threads.Atomic{Int64}(0)
-        _read_raw!(channel, fd, chunk, 1000, 1, offset, gaps, resyncs)
+        _read_raw!(channel, fd, 1, offset, gaps, resyncs)
         out = reduce(vcat, [vec(copy(m)) for m in channel])
         o = offset[]
         @test o >= first
@@ -179,14 +179,7 @@ end
         channel = SignalChannel{Complex{Int16},1}(1000, 10)
         atomics =
             (Threads.Atomic{Int64}(-1), Threads.Atomic{Int64}(0), Threads.Atomic{Int64}(0))
-        @test_logs (:warn, r"no sample tags") _read_raw!(
-            channel,
-            fd,
-            1000,
-            10,
-            1,
-            atomics...,
-        )
+        @test_logs (:warn, r"no sample tags") _read_raw!(channel, fd, 1, atomics...)
         @test atomics[1][] == -1 && !isopen(channel)
         rm(path)
     end

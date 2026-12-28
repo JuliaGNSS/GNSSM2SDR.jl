@@ -26,6 +26,12 @@ the chunks of one RF input as `Complex{Int16}` (12-bit values, tags removed);
 the first chunk has been delivered); `gap_samples[]` counts the samples lost
 upstream and replaced by zeros, `resyncs[]` the times the tags had to be locked
 onto again. `close` stops the recorder and waits for the reader.
+
+The reader reuses the chunks' matrices: `channel` must have a single consumer,
+and it must be done with a chunk before it takes the next one; whatever it
+needs for longer, it copies. Iterating `channel` with `for` does that;
+`collect`, `tee`, `membuffer` and `take!(channel, n)`, which hold on to several
+chunks, would see them overwritten. See `SignalChannels.BufferPool`.
 """
 mutable struct RawStream{C<:SignalChannel{Complex{Int16},1}}
     const channel::C
@@ -87,6 +93,11 @@ this process longer than that costs the recorder DMA buffers.
 
 The reader is a sticky task on the interactive pool that blocks in the kernel,
 so it needs an interactive thread of its own: start Julia with `-t N,M`.
+
+The channel queues up to `capacity_chunks` chunks, the slack for a consumer
+that falls behind before the reader backs into the pipe. Their matrices are
+reused: the channel's single consumer must be done with a chunk before it
+takes the next one (see [`GNSSM2SDR.RawStream`](@ref)).
 """
 function start_raw_stream(;
     csr::Union{LiteXCSR,AbstractString},
@@ -112,8 +123,6 @@ function start_raw_stream(;
     reader = Threads.@spawn :interactive _read_raw!(
         channel,
         rfd,
-        Int(chunk),
-        Int(capacity_chunks),
         Int(rf_input),
         offset,
         gaps,
@@ -238,21 +247,18 @@ end
 function _read_raw!(
     channel::SignalChannel,
     fd::Cint,
-    chunk::Int,
-    capacity_chunks::Int,
     rf_input::Int,
     offset::Threads.Atomic{Int64},
     gaps::Threads.Atomic{Int64},
     resyncs::Threads.Atomic{Int64},
 )
     current_task().sticky = true
-    nbuf = capacity_chunks + 2
-    pool = [Matrix{Complex{Int16}}(undef, chunk, 1) for _ = 1:nbuf]
+    pool = BufferPool(channel)    # see RawStream on reusing the chunks
+    buffer = next_buffer!(pool)
     block_words = 8192
     raw = Vector{UInt8}(undef, block_words * 8)
     dec = TagDecoder()
     slot = 2 * (rf_input - 1)
-    idx = 1
     fill_pos = 0
     next_index = Int64(-1)    # the device index the next output sample must be
     blocks = 0
@@ -292,25 +298,25 @@ function _read_raw!(
                     @warn "raw stream: $(i - next_index) samples lost upstream at device sample $next_index"
                 end
                 while next_index < i
-                    pool[idx][fill_pos+1, 1] = zero(Complex{Int16})
+                    buffer[fill_pos+1, 1] = zero(Complex{Int16})
                     fill_pos += 1
                     next_index += 1
                     Threads.atomic_add!(gaps, 1)
-                    if fill_pos == chunk
-                        put!(channel, pool[idx]);
-                        idx = mod1(idx + 1, nbuf);
+                    if fill_pos == size(buffer, 1)
+                        put!(channel, buffer)
+                        buffer = next_buffer!(pool)
                         fill_pos = 0
                     end
                 end
                 next_index > i && continue    # re-delivered history after a resync
                 re = words[4k-3+slot];
                 im = words[4k-2+slot]
-                pool[idx][fill_pos+1, 1] = Complex{Int16}(_sext12(re), _sext12(im))
+                buffer[fill_pos+1, 1] = Complex{Int16}(_sext12(re), _sext12(im))
                 fill_pos += 1
                 next_index += 1
-                if fill_pos == chunk
-                    put!(channel, pool[idx])
-                    idx = mod1(idx + 1, nbuf)
+                if fill_pos == size(buffer, 1)
+                    put!(channel, buffer)
+                    buffer = next_buffer!(pool)
                     fill_pos = 0
                 end
             end
