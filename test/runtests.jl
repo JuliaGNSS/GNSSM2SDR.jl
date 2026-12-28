@@ -163,6 +163,38 @@ end
         rm(path)
     end
 
+    @testset "a slow consumer sees every sample of more chunks than the pool holds" begin
+        # The channel queues 2 chunks, so the reader cycles through 4 buffers,
+        # more than twenty times over, and refills each while the consumer is slow.
+        first = 0x6_0000_0000 + 5
+        value(i) = Int16(i % 1500 + 1)
+        idx = collect(first:(first+12*8192+1023))
+        hole = idx[20_000:21_023]          # a lost DMA buffer, named exactly
+        deleteat!(idx, 20_000:21_023)
+        path, io = mktemp()
+        write(io, tagged_words(idx, value))
+        close(io)
+        stream = start_raw_stream(;
+            csr = shadow_csr(),
+            chunk = 1000,
+            capacity_chunks = 2,
+            command = `cat $path`,
+        )
+        expected(d) = d in hole ? zero(Complex{Int16}) : Complex{Int16}(value(d), -value(d))
+        chunks = wrong = 0
+        for m in stream.channel
+            sleep(0.002)                   # the reader runs ahead meanwhile
+            o = stream.sample_index_offset[]
+            wrong += count(k -> m[k, 1] != expected(o + chunks * 1000 + k - 1), 1:1000)
+            chunks += 1
+        end
+        @test chunks >= 80
+        @test wrong == 0
+        @test stream.gap_samples[] == length(hole) && stream.resyncs[] == 0
+        close(stream)
+        rm(path)
+    end
+
     @testset "a raw stream that never names its first sample" begin
         stream = start_raw_stream(; csr = shadow_csr(), chunk = 1000, command = `sleep 30`)
         @test_throws ErrorException sample_index_offset(stream; timeout = 0.1)
