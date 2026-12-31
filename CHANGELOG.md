@@ -1,6 +1,6 @@
 # Changelog
 
-# 1.0.0 (2026-12-11)
+# 1.0.0 (2026-12-31)
 
 
 * build(deps)!: run gnss_loop on HardwareLoopCore 2 ([49f5d72](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/49f5d72630e3d656a7f820f49be4f4c48431f022)), closes [HardwareLoopCore#25](https://github.com/HardwareLoopCore/issues/25)
@@ -19,6 +19,7 @@
 * **emulator:** follow gnss-m2sdr[#44](https://github.com/JuliaGNSS/GNSSM2SDR.jl/issues/44)'s review fixes ([ee460da](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/ee460da43dbe2a972f422389cace0a2302c2f106))
 * enter GC-safe around the blocking DMA1 read ([08fd94c](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/08fd94c46bd1bbe6429f4f877d69557274b16468))
 * **example:** give examples/ its own environment ([24e2c7a](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/24e2c7ab8a3c7db29d2fdc69320ddf466bdc472f))
+* **example:** print the latest fix, as GNSSReceiver 8 outputs a solution only once ([19b57d9](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/19b57d9026897dc8ef448bb807f0340af4888a2b))
 * **gnss_loop:** refuse Galileo E1B as CBOC below 12.276 MHz ([2204cf3](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/2204cf3400eafec7afebdb42ac19b6034a6c01a5))
 * **gnss_loop:** reject an unknown --signals list and an out-of-range --core ([dda7df2](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/dda7df2707e5484b49e49000e34d32d37640bcf7))
 * **gnss_loop:** report the replica history's span, so CBOC gets a noise reference ([0bd8c43](https://github.com/JuliaGNSS/GNSSM2SDR.jl/commit/0bd8c433d7217874560119ee4fcc05bd5d9ad9ac))
