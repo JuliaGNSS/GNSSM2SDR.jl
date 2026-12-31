@@ -40,10 +40,13 @@ function main()
     t0 = time()
     last_print = 0.0
     first_fix = nothing
+    # An output carries a solution only if its update produced one: print the latest.
+    fix = nothing
     try
         for d in data
             elapsed = time() - t0
-            if !isnothing(d.pvt.time) && isnothing(first_fix)
+            isnothing(d.pvt) || (fix = d.pvt)
+            if !isnothing(fix) && isnothing(first_fix)
                 first_fix = elapsed
                 @printf("first fix after %.1f s\n", elapsed)
                 flush(stdout)
@@ -63,19 +66,19 @@ function main()
                     ],
                     " ",
                 )
-                pos = if isnothing(d.pvt.time)
+                pos = if isnothing(fix)
                     "no fix"
                 else
-                    lla = LLAfromECEF(wgs84)(d.pvt.position)
-                    pdop = isnothing(d.pvt.dop) ? NaN : d.pvt.dop.PDOP
+                    lla = LLAfromECEF(wgs84)(fix.position)
+                    pdop = isnothing(fix.dop) ? NaN : fix.dop.PDOP
                     @sprintf(
                         "%.6f° %.6f° %.1f m, %d sats, PDOP %.1f, %s",
                         lla.lat,
                         lla.lon,
                         lla.alt,
-                        length(d.pvt.sats),
+                        length(fix.observations),
                         pdop,
-                        string(d.pvt.time)
+                        string(fix.time)
                     )
                 end
                 @printf(
